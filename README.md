@@ -1,6 +1,8 @@
-# `cua-fleet`
+# SkyFall
 
-Local-LLM multi-machine computer-use control plane built on [`trycua/cua`](https://github.com/trycua/cua), designed to let a local model (such as **GLM-5.3 with 1M context on DGX Spark**) drive macOS, Windows, and Linux machines over **Tailscale / LAN** with:
+Local-LLM multi-machine computer-use control plane (`cua-fleet`) built on [`trycua/cua`](https://github.com/trycua/cua), designed to let a local model (such as **GLM-5.3 with 1M context on DGX Spark**) drive macOS, Windows, and Linux machines over **Tailscale / LAN** with:
+
+![SkyFall Web UI](docs/skyfall-ui.png)
 
 - **Local Web UI + Live Viewer** (embedded H.264 WebCodecs viewer for Tier 1 `cua-spacesd` nodes; scoped window frames for Tier 2 sensitive nodes; human-in-the-loop Approval Drawer; global Emergency Stop).
 - **On-Device Agent Triggering** via **Streamable-HTTP MCP (`/mcp`)**, a **stdio MCP bridge (`cua-fleet mcp`)**, and **REST API (`/api/v1/tasks`)** — so agents on your Macs, Windows PC, or Linux boxes can delegate tasks to GLM-5.3 or invoke policy-gated fleet tools directly.
