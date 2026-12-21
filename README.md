@@ -2,6 +2,8 @@
 
 **Multi-machine AI computer-use control plane** built on [`trycua/cua`](https://github.com/trycua/cua). Connect **any OpenAI-compatible LLM** (local or cloud — vLLM, llama.cpp, Ollama, MLX, LiteLLM, LM Studio, OpenAI, etc.) to safely observe and drive **macOS, Windows, and Linux** machines over **Tailscale or LAN** from a single local Web UI and MCP server.
 
+🌐 **Project Page:** https://cguldogan.github.io/SkyFall/
+
 ![SkyFall Web UI](docs/skyfall-ui.png)
 
 ## Key Features

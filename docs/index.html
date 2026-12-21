@@ -1,0 +1,616 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>SkyFall — Multi-Machine AI Computer-Use Control Plane</title>
+    <meta
+      name="description"
+      content="Drive macOS, Windows, and Linux machines over Tailscale or LAN with any OpenAI-compatible LLM. Live H.264 streaming, Privacy Mode, MCP server, and tiered host-enforced security."
+    />
+    <meta name="theme-color" content="#0c0f14" />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="SkyFall — Multi-Machine AI Computer-Use Control Plane" />
+    <meta
+      property="og:description"
+      content="Observe and drive macOS, Windows, and Linux machines over Tailscale or LAN with any OpenAI-compatible LLM, live H.264 streaming, and tiered security."
+    />
+    <meta property="og:url" content="https://cguldogan.github.io/SkyFall/" />
+    <meta property="og:image" content="https://cguldogan.github.io/SkyFall/skyfall-ui.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <style>
+      :root {
+        --bg: #080b10;
+        --bg-elev: #0f141e;
+        --panel: #131926;
+        --border: #232e42;
+        --text: #e6edf7;
+        --muted: #8b9bb5;
+        --cyan: #38bdf8;
+        --cyan-soft: rgba(56, 189, 248, 0.14);
+        --violet: #a78bfa;
+        --green: #34d399;
+        --amber: #fbbf24;
+        --radius: 14px;
+        color-scheme: dark;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html {
+        scroll-behavior: smooth;
+      }
+
+      body {
+        margin: 0;
+        font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+        background:
+          radial-gradient(900px 420px at 50% -80px, rgba(56, 189, 248, 0.16), transparent 65%),
+          radial-gradient(640px 360px at 85% 15%, rgba(167, 139, 250, 0.1), transparent 60%),
+          var(--bg);
+        color: var(--text);
+        line-height: 1.6;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      a {
+        color: var(--cyan);
+        text-decoration: none;
+      }
+
+      a:hover {
+        text-decoration: underline;
+      }
+
+      code, pre {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      }
+
+      .container {
+        width: 100%;
+        max-width: 1120px;
+        margin: 0 auto;
+        padding: 0 24px;
+      }
+
+      /* Nav */
+      header {
+        position: sticky;
+        top: 0;
+        z-index: 20;
+        backdrop-filter: blur(14px);
+        background: rgba(8, 11, 16, 0.78);
+        border-bottom: 1px solid rgba(35, 46, 66, 0.75);
+      }
+
+      .nav {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        height: 64px;
+      }
+
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        font-weight: 700;
+        font-size: 18px;
+        letter-spacing: -0.02em;
+        color: var(--text);
+      }
+
+      .brand:hover {
+        text-decoration: none;
+      }
+
+      .brand img {
+        width: 28px;
+        height: 28px;
+        border-radius: 7px;
+      }
+
+      .nav-links {
+        display: flex;
+        align-items: center;
+        gap: 24px;
+        font-size: 14px;
+      }
+
+      .nav-links a {
+        color: var(--muted);
+        font-weight: 500;
+      }
+
+      .nav-links a:hover {
+        color: var(--text);
+        text-decoration: none;
+      }
+
+      .btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        padding: 10px 18px;
+        border-radius: 10px;
+        font-size: 14px;
+        font-weight: 600;
+        border: 1px solid var(--border);
+        background: var(--panel);
+        color: var(--text);
+        cursor: pointer;
+        transition: border-color 0.15s ease, transform 0.15s ease, background 0.15s ease;
+      }
+
+      .btn:hover {
+        text-decoration: none;
+        border-color: var(--cyan);
+        transform: translateY(-1px);
+      }
+
+      .btn-primary {
+        background: linear-gradient(135deg, #38bdf8, #6366f1);
+        border-color: transparent;
+        color: #060910;
+      }
+
+      .btn-primary:hover {
+        border-color: transparent;
+        filter: brightness(1.07);
+      }
+
+      /* Hero */
+      .hero {
+        padding: 72px 0 40px;
+        text-align: center;
+      }
+
+      .badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        padding: 5px 12px;
+        border-radius: 999px;
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--cyan);
+        background: var(--cyan-soft);
+        border: 1px solid rgba(56, 189, 248, 0.3);
+        margin-bottom: 20px;
+      }
+
+      .badge-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: var(--green);
+        box-shadow: 0 0 8px var(--green);
+      }
+
+      h1 {
+        margin: 0 auto 18px;
+        max-width: 820px;
+        font-size: clamp(36px, 6vw, 58px);
+        line-height: 1.08;
+        letter-spacing: -0.035em;
+        background: linear-gradient(180deg, #ffffff 15%, #9cc4e8 100%);
+        -webkit-background-clip: text;
+        -webkit-text-fill-color: transparent;
+      }
+
+      .hero p {
+        margin: 0 auto 30px;
+        max-width: 670px;
+        font-size: 18px;
+        color: var(--muted);
+      }
+
+      .hero-actions {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: center;
+        gap: 12px;
+        margin-bottom: 44px;
+      }
+
+      .screenshot-wrap {
+        position: relative;
+        border-radius: 18px;
+        padding: 10px;
+        background: linear-gradient(180deg, rgba(56, 189, 248, 0.25), rgba(35, 46, 66, 0.4));
+        box-shadow: 0 28px 90px rgba(0, 0, 0, 0.65), 0 0 60px rgba(56, 189, 248, 0.08);
+      }
+
+      .screenshot-wrap img {
+        display: block;
+        width: 100%;
+        height: auto;
+        border-radius: 11px;
+        background: #0c0f14;
+      }
+
+      /* Sections */
+      section {
+        padding: 64px 0;
+      }
+
+      .section-head {
+        margin-bottom: 32px;
+      }
+
+      .section-head h2 {
+        margin: 0 0 8px;
+        font-size: clamp(24px, 3.5vw, 34px);
+        letter-spacing: -0.025em;
+      }
+
+      .section-head p {
+        margin: 0;
+        color: var(--muted);
+        max-width: 640px;
+      }
+
+      /* Feature grid */
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+        gap: 18px;
+      }
+
+      .card {
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        padding: 22px;
+        transition: border-color 0.15s ease;
+      }
+
+      .card:hover {
+        border-color: rgba(56, 189, 248, 0.5);
+      }
+
+      .card-tag {
+        display: inline-block;
+        font-size: 11px;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: var(--cyan);
+        margin-bottom: 10px;
+      }
+
+      .card h3 {
+        margin: 0 0 8px;
+        font-size: 17px;
+        letter-spacing: -0.015em;
+      }
+
+      .card p {
+        margin: 0;
+        font-size: 14px;
+        color: var(--muted);
+      }
+
+      /* Tiers table */
+      .tiers {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+        gap: 18px;
+      }
+
+      .tier-card {
+        background: var(--bg-elev);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        padding: 24px;
+      }
+
+      .tier-pill {
+        display: inline-block;
+        padding: 3px 10px;
+        border-radius: 999px;
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.04em;
+        margin-bottom: 12px;
+      }
+
+      .tier-1 {
+        background: rgba(56, 189, 248, 0.14);
+        color: var(--cyan);
+        border: 1px solid rgba(56, 189, 248, 0.35);
+      }
+
+      .tier-2 {
+        background: rgba(251, 191, 36, 0.14);
+        color: var(--amber);
+        border: 1px solid rgba(251, 191, 36, 0.35);
+      }
+
+      .tier-card h3 {
+        margin: 0 0 10px;
+        font-size: 20px;
+      }
+
+      .tier-card ul {
+        margin: 12px 0 0;
+        padding-left: 18px;
+        color: var(--muted);
+        font-size: 14px;
+      }
+
+      .tier-card li {
+        margin-bottom: 6px;
+      }
+
+      /* Code block */
+      .code-box {
+        position: relative;
+        background: #0b0f17;
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        overflow: hidden;
+      }
+
+      .code-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 10px 16px;
+        background: var(--panel);
+        border-bottom: 1px solid var(--border);
+        font-size: 12px;
+        color: var(--muted);
+      }
+
+      .copy-btn {
+        background: transparent;
+        border: 1px solid var(--border);
+        color: var(--text);
+        border-radius: 7px;
+        padding: 4px 10px;
+        font-size: 12px;
+        cursor: pointer;
+      }
+
+      .copy-btn:hover {
+        border-color: var(--cyan);
+        color: var(--cyan);
+      }
+
+      pre {
+        margin: 0;
+        padding: 18px 20px;
+        overflow-x: auto;
+        font-size: 13px;
+        line-height: 1.65;
+        color: #dbe7f8;
+      }
+
+      .cm {
+        color: #6b7d99;
+      }
+
+      footer {
+        border-top: 1px solid var(--border);
+        padding: 32px 0 48px;
+        color: var(--muted);
+        font-size: 14px;
+      }
+
+      .footer-inner {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+      }
+
+      @media (max-width: 680px) {
+        .nav-links {
+          display: none;
+        }
+        .hero {
+          padding-top: 48px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="container nav">
+        <a class="brand" href="#">
+          <img src="./favicon.svg" alt="SkyFall logo" />
+          <span>SkyFall</span>
+        </a>
+        <nav class="nav-links">
+          <a href="#features">Features</a>
+          <a href="#security">Security Tiers</a>
+          <a href="#quickstart">Quickstart</a>
+          <a href="https://github.com/cguldogan/SkyFall">GitHub</a>
+        </nav>
+        <a class="btn btn-primary" href="https://github.com/cguldogan/SkyFall">View on GitHub</a>
+      </div>
+    </header>
+
+    <main>
+      <section class="hero">
+        <div class="container">
+          <div class="badge">
+            <span class="badge-dot"></span>
+            Built on trycua/cua · macOS · Windows · Linux
+          </div>
+          <h1>Control your entire fleet with any OpenAI-compatible LLM.</h1>
+          <p>
+            SkyFall is a local-first multi-machine computer-use control plane over Tailscale or LAN —
+            with live H.264 desktop streaming, Privacy Mode, interactive human-in-the-loop approvals,
+            and an MCP server for on-device agents.
+          </p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="#quickstart">Get Started</a>
+            <a class="btn" href="https://github.com/cguldogan/SkyFall">Source Code</a>
+            <a class="btn" href="https://github.com/cguldogan/SkyFall/blob/main/config/fleet.example.yaml">Example Config</a>
+          </div>
+
+          <div class="screenshot-wrap">
+            <img
+              src="./skyfall-ui.png"
+              alt="SkyFall Web UI showing a live multi-machine fleet with H.264 desktop streaming and Privacy Mode enabled"
+              loading="eager"
+            />
+          </div>
+        </div>
+      </section>
+
+      <section id="features">
+        <div class="container">
+          <div class="section-head">
+            <h2>Built for real networks, not toy sandboxes</h2>
+            <p>
+              Drive physical Macs, Windows workstations, and Linux hosts with fast accessibility-first
+              automation while keeping sensitive machines strictly isolated.
+            </p>
+          </div>
+          <div class="grid">
+            <div class="card">
+              <div class="card-tag">Model Agnostic</div>
+              <h3>Any OpenAI-Compatible LLM</h3>
+              <p>
+                Plug in vLLM, llama.cpp, Ollama, MLX, LiteLLM, LM Studio, or cloud gateways. Runs
+                accessibility-first for fast text-only models and supports optional VLM screenshots.
+              </p>
+            </div>
+            <div class="card">
+              <div class="card-tag">Live Operations</div>
+              <h3>Embedded H.264 Viewer</h3>
+              <p>
+                Watch Tier 1 hosts live via proxied WebCodecs streaming with view-only mode, stream
+                blur, collapsible panels, and scoped window captures for Tier 2 hosts.
+              </p>
+            </div>
+            <div class="card">
+              <div class="card-tag">Human-in-the-Loop</div>
+              <h3>Approvals, Questions &amp; E-Stop</h3>
+              <p>
+                Gate risky shell commands and foreground input in the Approval Drawer, answer live
+                <code>ask_user</code> decision popups mid-task, or halt all running tasks instantly.
+              </p>
+            </div>
+            <div class="card">
+              <div class="card-tag">Screen-Share Ready</div>
+              <h3>One-Click Privacy Mode</h3>
+              <p>
+                Mask hostnames, IP addresses, emails, local paths, and tokens across the entire UI
+                without changing your underlying configuration.
+              </p>
+            </div>
+            <div class="card">
+              <div class="card-tag">Agent Interop</div>
+              <h3>Streamable-HTTP MCP &amp; REST</h3>
+              <p>
+                Expose <code>/mcp</code>, a stdio bridge (<code>cua-fleet mcp</code>), and
+                <code>/api/v1/tasks</code> so coding agents on any machine can trigger policy-gated
+                fleet actions.
+              </p>
+            </div>
+            <div class="card">
+              <div class="card-tag">Long Context</div>
+              <h3>Session Memory &amp; Compaction</h3>
+              <p>
+                Keep multi-turn context per machine with live token tracking, automatic or one-click
+                compaction, and live-editable system prompts.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="security">
+        <div class="container">
+          <div class="section-head">
+            <h2>Tiered host-enforced security</h2>
+            <p>
+              Mix dedicated dev boxes and personal laptops in one fleet without granting remote shell
+              access to sensitive devices.
+            </p>
+          </div>
+          <div class="tiers">
+            <div class="tier-card">
+              <span class="tier-pill tier-1">TIER 1 · FULL WORKSTATION</span>
+              <h3><code>cua-spacesd</code> over Tailscale / LAN</h3>
+              <ul>
+                <li>Live low-latency H.264 desktop stream via reverse proxy</li>
+                <li>Accessibility-tree GUI control + native gRPC shell &amp; file tools</li>
+                <li>Policy-gated risky command approvals &amp; per-machine toggles</li>
+                <li>One-script rollout for macOS, Windows, and Linux</li>
+              </ul>
+            </div>
+            <div class="tier-card">
+              <span class="tier-pill tier-2">TIER 2 · SENSITIVE HOST</span>
+              <h3>Bounded <code>cua-driver</code> (Local or SSH)</h3>
+              <ul>
+                <li>Zero remote shell execution and zero remote file I/O</li>
+                <li>Host-enforced YAML capability manifest (allowlisted apps only)</li>
+                <li>No full-desktop stream — scoped window frames only</li>
+                <li>Per-action human approval &amp; foreground input disabled by default</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="quickstart">
+        <div class="container">
+          <div class="section-head">
+            <h2>Quickstart</h2>
+            <p>Requires Python 3.12+, <code>uv</code>, Node.js 18+, and an OpenAI-compatible LLM endpoint.</p>
+          </div>
+          <div class="code-box">
+            <div class="code-head">
+              <span>shell</span>
+              <button class="copy-btn" id="copy-qs" type="button">Copy</button>
+            </div>
+            <pre id="qs-code"><span class="cm"># Clone and install dependencies</span>
+git clone https://github.com/cguldogan/SkyFall.git
+cd SkyFall
+uv sync
+
+<span class="cm"># Create your private local config (gitignored)</span>
+uv run cua-fleet init-config
+
+<span class="cm"># Build the Web UI and start the control plane + MCP server</span>
+(cd frontend &amp;&amp; npm install &amp;&amp; npm run build)
+uv run cua-fleet serve --config config/fleet.yaml</pre>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <div class="container footer-inner">
+        <span>SkyFall · Built on <a href="https://github.com/trycua/cua">trycua/cua</a></span>
+        <div>
+          <a href="https://github.com/cguldogan/SkyFall">Repository</a> ·
+          <a href="https://github.com/cguldogan/SkyFall/blob/main/README.md">Documentation</a> ·
+          <a href="https://github.com/cguldogan/SkyFall/issues">Issues</a>
+        </div>
+      </div>
+    </footer>
+
+    <script>
+      const btn = document.getElementById("copy-qs");
+      const code = document.getElementById("qs-code");
+      btn.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(code.innerText);
+          btn.textContent = "Copied!";
+          setTimeout(() => (btn.textContent = "Copy"), 1600);
+        } catch {}
+      });
+    </script>
+  </body>
+</html>
