@@ -789,7 +789,10 @@ export function App() {
           >
             {sidebarHidden ? "» Fleet" : "« Fleet"}
           </button>
-          <div className="brand">cua-fleet</div>
+          <div className="brand">
+            <img src="/favicon.svg" alt="" className="brand-icon" width={20} height={20} />
+            <span>SkyFall</span>
+          </div>
           {health && (
             <div className="llm-pill" title={privacyMode ? "[redacted-endpoint]" : health.llm.base_url}>
               <span className="dot dot-cyan" />

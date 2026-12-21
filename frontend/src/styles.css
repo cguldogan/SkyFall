@@ -54,10 +54,21 @@ code, pre {
 }
 
 .brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
   font-weight: 700;
   font-size: 16px;
   letter-spacing: -0.02em;
   color: var(--cyan);
+}
+
+.brand-icon {
+  display: block;
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  flex-shrink: 0;
 }
 
 .llm-pill, .ws-pill, .pending-pill {

@@ -12,7 +12,7 @@ from typing import Any, Literal
 import yaml
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -579,6 +579,30 @@ def create_app(
         @app.get("/")
         async def serve_index() -> FileResponse:
             return FileResponse(resolved_static / "index.html")
+
+        @app.get("/favicon.svg")
+        async def serve_favicon_svg() -> Response:
+            svg_path = resolved_static / "favicon.svg"
+            if svg_path.exists():
+                return FileResponse(svg_path, media_type="image/svg+xml")
+            return Response(status_code=404)
+
+        @app.get("/favicon.ico")
+        async def serve_favicon_ico() -> Response:
+            ico_path = resolved_static / "favicon.ico"
+            if ico_path.exists():
+                return FileResponse(ico_path, media_type="image/x-icon")
+            svg_path = resolved_static / "favicon.svg"
+            if svg_path.exists():
+                return FileResponse(svg_path, media_type="image/svg+xml")
+            return Response(status_code=404)
+
+        @app.get("/site.webmanifest")
+        async def serve_webmanifest() -> Response:
+            mf_path = resolved_static / "site.webmanifest"
+            if mf_path.exists():
+                return FileResponse(mf_path, media_type="application/manifest+json")
+            return Response(status_code=404)
     else:
 
         @app.get("/")
