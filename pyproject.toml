@@ -5,7 +5,9 @@ build-backend = "hatchling.build"
 [project]
 name = "cua-fleet"
 version = "0.1.0"
-description = "Local LLM multi-machine computer-use control plane built on trycua/cua"
+description = "Multi-machine AI computer-use control plane built on trycua/cua"
+readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.12"
 dependencies = [
     "click>=8.1.7",
