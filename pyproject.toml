@@ -1,0 +1,49 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "cua-fleet"
+version = "0.1.0"
+description = "Local LLM multi-machine computer-use control plane built on trycua/cua"
+requires-python = ">=3.12"
+dependencies = [
+    "click>=8.1.7",
+    "fastapi>=0.115.0",
+    "httpx>=0.28.0",
+    "openai>=1.65.0",
+    "pydantic>=2.10.0",
+    "pydantic-settings>=2.7.0",
+    "pyyaml>=6.0.2",
+    "uvicorn[standard]>=0.34.0",
+    "websockets>=14.0",
+]
+
+[project.optional-dependencies]
+cua = [
+    "cua-sandbox>=0.10.0",
+]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.25.0",
+    "ruff>=0.9.0",
+]
+
+[project.scripts]
+cua-fleet = "cua_fleet.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["backend/cua_fleet"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]

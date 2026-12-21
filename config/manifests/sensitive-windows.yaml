@@ -1,0 +1,38 @@
+# Host-enforced capability manifest for a Tier 2 SENSITIVE Windows machine.
+# Place at %USERPROFILE%\.config\cua-driver\sensitive-manifest.yaml
+# Set user env vars before `cua-driver autostart enable && cua-driver autostart kick`:
+#   CUA_DRIVER_PERMISSION_MODE=bounded
+#   CUA_DRIVER_CAPABILITY_MANIFEST_FILE=C:\Users\<you>\.config\cua-driver\sensitive-manifest.yaml
+#   CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED=1
+
+version: 3
+expires_after: 12h
+idle_timeout: 30m
+
+allow:
+  tools:
+    - start_session
+    - end_session
+    - list_apps
+    - list_windows
+    - get_window_state
+    - click
+    - type_text
+    - press_key
+    - hotkey
+    - scroll
+    - verify_state
+
+resources:
+  apps:
+    - executable: C:\Windows\System32\notepad.exe
+      launch: true
+      windows: all
+      terminate: driver_launched
+    - executable: C:\Windows\System32\calc.exe
+      launch: true
+      windows: all
+      terminate: driver_launched
+
+  desktop:
+    display: false

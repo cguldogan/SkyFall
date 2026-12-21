@@ -1,0 +1,49 @@
+# Host-enforced capability manifest for a Tier 2 SENSITIVE macOS machine.
+# Copy to ~/.config/cua-driver/sensitive-manifest.yaml on the target Mac,
+# and launch CuaDriver.app with:
+#   open -n -g /Applications/CuaDriver.app --args serve \
+#     --permission-mode bounded \
+#     --capability-manifest "$HOME/.config/cua-driver/sensitive-manifest.yaml" \
+#     --approve-capability-manifest
+#
+# Everything not explicitly listed below is DENIED by the target host runtime itself,
+# even if the controller or LLM is compromised or prompt-injected.
+
+version: 3
+expires_after: 12h
+idle_timeout: 30m
+
+allow:
+  tools:
+    - start_session
+    - end_session
+    - list_apps
+    - list_windows
+    - get_window_state
+    - click
+    - type_text
+    - press_key
+    - hotkey
+    - scroll
+    - invoke_menu
+    - verify_state
+
+resources:
+  apps:
+    # Customize to ONLY the specific apps this sensitive machine allows driving
+    - bundle_id: com.apple.Calculator
+      launch: true
+      windows: all
+      terminate: driver_launched
+    - bundle_id: com.apple.Notes
+      launch: true
+      windows: all
+      terminate: none
+    - bundle_id: com.apple.TextEdit
+      launch: true
+      windows: all
+      terminate: driver_launched
+
+  # Prevent full-display capture and clicking outside allowlisted app windows
+  desktop:
+    display: false

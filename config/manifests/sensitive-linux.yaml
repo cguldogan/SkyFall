@@ -1,0 +1,38 @@
+# Host-enforced capability manifest for a Tier 2 SENSITIVE Linux machine.
+# Place at ~/.config/cua-driver/sensitive-manifest.yaml
+# Run cua-driver serve with:
+#   cua-driver serve --permission-mode bounded \
+#     --capability-manifest ~/.config/cua-driver/sensitive-manifest.yaml \
+#     --approve-capability-manifest
+
+version: 3
+expires_after: 12h
+idle_timeout: 30m
+
+allow:
+  tools:
+    - start_session
+    - end_session
+    - list_apps
+    - list_windows
+    - get_window_state
+    - click
+    - type_text
+    - press_key
+    - hotkey
+    - scroll
+    - verify_state
+
+resources:
+  apps:
+    - executable: /usr/bin/gnome-calculator
+      launch: true
+      windows: all
+      terminate: driver_launched
+    - executable: /usr/bin/gedit
+      launch: true
+      windows: all
+      terminate: driver_launched
+
+  desktop:
+    display: false

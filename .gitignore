@@ -1,0 +1,24 @@
+# Local private fleet config & secrets (never commit)
+config/fleet.yaml
+.env
+.env.*
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Frontend / Node
+frontend/node_modules/
+frontend/dist/
+frontend/tsconfig.tsbuildinfo
+
+# Runtime logs, databases, OS junk
+*.log
+*.jsonl
+*.db
+*.sqlite*
+.DS_Store

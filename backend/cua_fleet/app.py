@@ -1,0 +1,595 @@
+"""FastAPI Control Plane application: REST API, WebSocket live stream, Fleet MCP, Live Viewer Proxy, Web UI."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from cua_fleet.agent import FleetToolExecutor, LLMClient, TaskOrchestrator
+from cua_fleet.agent.loop import SYSTEM_PROMPT as DEFAULT_SYSTEM_PROMPT
+from cua_fleet.audit import AuditLog
+from cua_fleet.config import FleetConfig
+from cua_fleet.events import EventBus
+from cua_fleet.mcp_server import build_mcp_router, resolve_caller
+from cua_fleet.policy import ApprovalBroker, PolicyEngine, QuestionBroker
+from cua_fleet.proxy import build_proxy_router
+from cua_fleet.registry import FleetRegistry
+
+
+class CreateTaskBody(BaseModel):
+    goal: str = Field(..., min_length=1)
+    target_machine: str | None = None
+    vision: bool | None = None
+    auto_approve: bool = False
+    continue_session: bool = True
+    max_steps: int | None = None
+    wait: bool = False
+
+
+class EnhancePromptBody(BaseModel):
+    goal: str = Field(..., min_length=1)
+    target_machine: str | None = None
+
+
+class UpdateLLMSettingsBody(BaseModel):
+    base_url: str | None = None
+    model: str | None = None
+    context_window: int | None = None
+    vision: bool | None = None
+    temperature: float | None = None
+    max_steps: int | None = None
+    max_tokens: int | None = None
+    compact_threshold_ratio: float | None = None
+    system_prompt: str | None = None
+    reset_system_prompt: bool = False
+
+
+class UpdateMachinePolicyBody(BaseModel):
+    allow_shell: bool | None = None
+    allow_files: bool | None = None
+    allow_foreground: bool | None = None
+    require_approval_for_shell: bool | None = None
+    require_approval_for_foreground: bool | None = None
+    require_approval_for_actions: bool | None = None
+
+
+class ResolveApprovalBody(BaseModel):
+    decision: Literal["approve", "approve_session", "deny"]
+    resolved_by: str = "webui-operator"
+
+
+class RespondQuestionBody(BaseModel):
+    answer: str | None = None
+    cancel: bool = False
+
+
+class QuickInspectBody(BaseModel):
+    pid: int
+    window_id: str
+
+
+_WINDOW_LINE_RE = re.compile(
+    r'^-\s+(?P<app>.+?)\s+\(pid\s+(?P<pid>\d+)\)\s+'
+    r'(?:"(?P<title>[^"]*)"|\(no title\))\s+'
+    r'\[window_id:\s*(?P<window_id>[^\]]+)\]'
+    r'(?P<flags>.*)$'
+)
+
+
+def parse_windows_list(text: str) -> list[dict[str, Any]]:
+    """Parse cua-driver list_windows output (either JSON or bullet-list text)."""
+    stripped = (text or "").strip()
+    if stripped.startswith("{") or stripped.startswith("["):
+        try:
+            obj = json.loads(stripped)
+            raw_list = obj.get("windows") or obj.get("items") or [] if isinstance(obj, dict) else obj
+            out: list[dict[str, Any]] = []
+            for w in raw_list:
+                if isinstance(w, dict) and w.get("pid") is not None and (w.get("window_id") or w.get("id")):
+                    out.append(
+                        {
+                            "pid": int(w["pid"]),
+                            "window_id": str(w.get("window_id") or w.get("id")),
+                            "app": str(w.get("app") or w.get("app_name") or w.get("bundle_id") or ""),
+                            "title": str(w.get("title") or w.get("name") or ""),
+                            "off_screen": bool(w.get("off_screen", False)),
+                        }
+                    )
+            return out
+        except json.JSONDecodeError:
+            pass
+
+    windows: list[dict[str, Any]] = []
+    for line in stripped.splitlines():
+        m = _WINDOW_LINE_RE.match(line.strip())
+        if not m:
+            continue
+        flags = m.group("flags") or ""
+        windows.append(
+            {
+                "pid": int(m.group("pid")),
+                "window_id": m.group("window_id").strip(),
+                "app": m.group("app").strip(),
+                "title": (m.group("title") or "").strip(),
+                "off_screen": "off-screen" in flags.lower(),
+            }
+        )
+    windows.sort(key=lambda w: (w["off_screen"], not bool(w["title"]), w["app"].lower()))
+    return windows
+
+
+def create_app(
+    config: FleetConfig,
+    *,
+    config_path: Path | None = None,
+    llm_client: LLMClient | None = None,
+    static_dir: Path | None = None,
+    probe_on_startup: bool = True,
+) -> FastAPI:
+    events = EventBus()
+    audit = AuditLog(config.server.expanded_audit_path)
+    registry = FleetRegistry(config, events)
+    policy = PolicyEngine(config)
+    approvals = ApprovalBroker(events, timeout_secs=config.server.approval_timeout_secs)
+    questions = QuestionBroker(events, timeout_secs=config.server.approval_timeout_secs)
+    executor = FleetToolExecutor(config, registry, policy, approvals, audit, questions=questions)
+    orchestrator = TaskOrchestrator(
+        config=config,
+        registry=registry,
+        executor=executor,
+        events=events,
+        audit=audit,
+        llm_client=llm_client,
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        probe_task: asyncio.Task[Any] | None = None
+        if probe_on_startup:
+            probe_task = asyncio.create_task(registry.probe_all())
+        try:
+            yield
+        finally:
+            if probe_task and not probe_task.done():
+                probe_task.cancel()
+            await orchestrator.cancel_all()
+            await approvals.cancel_all()
+            await questions.cancel_all()
+            await registry.close_all()
+
+    app = FastAPI(title="cua-fleet", version="0.1.0", lifespan=lifespan)
+    app.state.config = config
+    app.state.registry = registry
+    app.state.policy = policy
+    app.state.approvals = approvals
+    app.state.questions = questions
+    app.state.executor = executor
+    app.state.orchestrator = orchestrator
+    app.state.events = events
+    app.state.audit = audit
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[
+            "http://127.0.0.1:5173",
+            "http://localhost:5173",
+            f"http://127.0.0.1:{config.server.port}",
+            f"http://localhost:{config.server.port}",
+        ],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    # Mount Secure-Context Live Viewer reverse proxy (/proxy/{machine_id}/...)
+    app.include_router(build_proxy_router(registry.get_config))
+
+    # Mount Streamable-HTTP Fleet MCP server (/mcp)
+    app.include_router(
+        build_mcp_router(config=config, orchestrator=orchestrator, executor=executor)
+    )
+
+    # ------------------------------------------------------------------
+    # REST API (/api/v1/...)
+    # ------------------------------------------------------------------
+    @app.get("/api/v1/health")
+    async def api_health() -> dict[str, Any]:
+        return {
+            "ok": True,
+            "llm": {
+                "base_url": config.llm.base_url,
+                "model": config.llm.model,
+                "context_window": config.llm.context_window,
+                "vision": config.llm.vision,
+            },
+            "public_url": config.server.effective_public_url,
+            "machines_count": len(config.machines),
+            "pending_approvals": len(approvals.list_requests(pending_only=True)),
+        }
+
+    @app.get("/api/v1/machines")
+    async def api_list_machines() -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for m in registry.list_configs():
+            h = registry.get_health(m.id)
+            frame = registry.get_latest_frame(m.id)
+            out.append(
+                {
+                    "id": m.id,
+                    "name": m.name,
+                    "os": m.os,
+                    "tier": m.tier,
+                    "transport": m.transport,
+                    "host": m.host or m.ssh_target or "localhost",
+                    "tags": m.tags,
+                    "description": m.description,
+                    "allowed_callers": m.allowed_callers,
+                    "policy": m.policy.model_dump(mode="json"),
+                    "health": h.model_dump(mode="json") if h else None,
+                    "active_owner": registry.active_owner(m.id),
+                    "latest_frame": frame.model_dump(mode="json") if frame else None,
+                }
+            )
+        return out
+
+    @app.post("/api/v1/machines/probe")
+    async def api_probe_all() -> list[dict[str, Any]]:
+        results = await registry.probe_all()
+        return [r.model_dump(mode="json") for r in results]
+
+    @app.post("/api/v1/machines/{machine_id}/probe")
+    async def api_probe_one(machine_id: str) -> dict[str, Any]:
+        if registry.get_config(machine_id) is None:
+            raise HTTPException(status_code=404, detail=f"Unknown machine '{machine_id}'")
+        res = await registry.probe_one(machine_id)
+        return res.model_dump(mode="json")
+
+    @app.get("/api/v1/machines/{machine_id}/windows")
+    async def api_machine_windows(machine_id: str) -> dict[str, Any]:
+        if registry.get_config(machine_id) is None:
+            raise HTTPException(status_code=404, detail=f"Unknown machine '{machine_id}'")
+        outcome = await executor.execute(
+            tool="list_windows",
+            arguments={"machine": machine_id},
+            caller="webui",
+            allow_screenshots=False,
+        )
+        data = outcome.model_dump(mode="json")
+        data["windows"] = parse_windows_list(outcome.text)
+        return data
+
+    @app.post("/api/v1/machines/{machine_id}/capture-window")
+    async def api_capture_window(machine_id: str, body: QuickInspectBody) -> dict[str, Any]:
+        """Manually refresh the scoped live frame for a Tier 2 (or Tier 1) window."""
+        if registry.get_config(machine_id) is None:
+            raise HTTPException(status_code=404, detail=f"Unknown machine '{machine_id}'")
+        outcome = await executor.execute(
+            tool="get_window_state",
+            arguments={
+                "machine": machine_id,
+                "pid": body.pid,
+                "window_id": body.window_id,
+                "include_screenshot": True,
+                "max_elements": 40,
+                "max_depth": 4,
+            },
+            caller="webui",
+            allow_screenshots=True,
+        )
+        return outcome.model_dump(mode="json")
+
+    @app.post("/api/v1/prompt/enhance")
+    async def api_enhance_prompt(body: EnhancePromptBody) -> dict[str, Any]:
+        try:
+            enhanced = await orchestrator.enhance_prompt(
+                goal=body.goal,
+                target_machine=body.target_machine,
+            )
+            return {"ok": True, "original": body.goal, "enhanced": enhanced}
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.get("/api/v1/tasks")
+    async def api_list_tasks(limit: int = 50) -> list[dict[str, Any]]:
+        return [t.model_dump(mode="json") for t in orchestrator.list_tasks(limit=limit)]
+
+    @app.delete("/api/v1/tasks")
+    async def api_clear_tasks() -> dict[str, Any]:
+        cleared = orchestrator.clear_finished_tasks()
+        await events.publish("tasks_cleared", {"cleared": cleared})
+        return {"ok": True, "cleared": cleared}
+
+    @app.post("/api/v1/tasks")
+    async def api_create_task(body: CreateTaskBody, request: Request) -> dict[str, Any]:
+        resolved = resolve_caller(request, config)
+        if resolved is None:
+            raise HTTPException(status_code=401, detail="Unauthorized caller")
+        caller_id, _ = resolved
+        # Requests from the local Web UI carry no bearer token and default to webui
+        if caller_id == "local-agent" and not request.headers.get("x-cua-caller"):
+            caller_id = "webui"
+        rec = await orchestrator.start_task(
+            goal=body.goal,
+            caller=caller_id,
+            target_machine=body.target_machine,
+            vision=body.vision,
+            # Only allow auto_approve when explicitly toggled by the Web UI operator
+            auto_approve=bool(body.auto_approve and caller_id == "webui"),
+            continue_session=body.continue_session,
+            max_steps=body.max_steps,
+        )
+        if body.wait:
+            rec = await orchestrator.wait_for_task(rec.id)
+        return rec.model_dump(mode="json")
+
+    @app.get("/api/v1/tasks/{task_id}")
+    async def api_get_task(task_id: str) -> dict[str, Any]:
+        rec = orchestrator.get_task(task_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
+        return rec.model_dump(mode="json")
+
+    @app.post("/api/v1/tasks/{task_id}/cancel")
+    async def api_cancel_task(task_id: str) -> dict[str, Any]:
+        rec = await orchestrator.cancel_task(task_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
+        return rec.model_dump(mode="json")
+
+    @app.post("/api/v1/emergency-stop")
+    async def api_emergency_stop() -> dict[str, Any]:
+        cancelled_tasks = await orchestrator.cancel_all()
+        cancelled_approvals = await approvals.cancel_all()
+        cancelled_questions = await questions.cancel_all()
+        await events.publish(
+            "emergency_stop",
+            {
+                "cancelled_tasks": cancelled_tasks,
+                "cancelled_approvals": cancelled_approvals,
+                "cancelled_questions": cancelled_questions,
+            },
+        )
+        return {
+            "ok": True,
+            "cancelled_tasks": cancelled_tasks,
+            "cancelled_approvals": cancelled_approvals,
+            "cancelled_questions": cancelled_questions,
+        }
+
+    @app.get("/api/v1/questions")
+    async def api_list_questions(pending_only: bool = False) -> list[dict[str, Any]]:
+        return [
+            q.model_dump(mode="json")
+            for q in questions.list_questions(pending_only=pending_only)
+        ]
+
+    @app.post("/api/v1/questions/{question_id}")
+    async def api_respond_question(
+        question_id: str, body: RespondQuestionBody
+    ) -> dict[str, Any]:
+        try:
+            item = await questions.respond(
+                question_id, answer=body.answer, cancel=body.cancel
+            )
+            return item.model_dump(mode="json")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/v1/approvals")
+    async def api_list_approvals(pending_only: bool = False) -> list[dict[str, Any]]:
+        return [
+            r.model_dump(mode="json")
+            for r in approvals.list_requests(pending_only=pending_only)
+        ]
+
+    @app.post("/api/v1/approvals/{approval_id}")
+    async def api_resolve_approval(
+        approval_id: str, body: ResolveApprovalBody
+    ) -> dict[str, Any]:
+        try:
+            req = await approvals.resolve(
+                approval_id, body.decision, resolved_by=body.resolved_by
+            )
+            return req.model_dump(mode="json")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/v1/audit")
+    async def api_audit(
+        limit: int = 100, machine_id: str | None = None, caller: str | None = None
+    ) -> list[dict[str, Any]]:
+        return [
+            e.model_dump(mode="json")
+            for e in audit.list_recent(limit=limit, machine_id=machine_id, caller=caller)
+        ]
+
+    @app.delete("/api/v1/audit")
+    async def api_clear_audit() -> dict[str, Any]:
+        cleared = audit.clear()
+        await events.publish("audit_cleared", {"cleared": cleared})
+        return {"ok": True, "cleared": cleared}
+
+    def _persist_config() -> bool:
+        if config_path is None:
+            return False
+        data = config.model_dump(mode="json", exclude_none=True)
+        # Never persist inline secret tokens if token_env is present
+        for m in data.get("machines", []):
+            if m.get("token_env"):
+                m.pop("token", None)
+        for c in data.get("callers", []):
+            if c.get("token_env"):
+                c.pop("token", None)
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(
+            yaml.safe_dump(data, sort_keys=False, default_flow_style=False),
+            encoding="utf-8",
+        )
+        return True
+
+    @app.get("/api/v1/sessions")
+    async def api_list_sessions() -> list[dict[str, Any]]:
+        return orchestrator.list_sessions()
+
+    @app.post("/api/v1/sessions/{session_key}/compact")
+    async def api_compact_session(session_key: str) -> dict[str, Any]:
+        try:
+            return await orchestrator.compact_session(session_key)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.delete("/api/v1/sessions/{session_key}")
+    async def api_reset_session(session_key: str) -> dict[str, Any]:
+        return await orchestrator.reset_session(session_key)
+
+    @app.get("/api/v1/settings")
+    async def api_get_settings() -> dict[str, Any]:
+        return {
+            "config_path": str(config_path) if config_path else None,
+            "llm": {
+                "base_url": config.llm.base_url,
+                "model": config.llm.model,
+                "context_window": config.llm.context_window,
+                "vision": config.llm.vision,
+                "temperature": config.llm.temperature,
+                "max_steps": config.llm.max_steps,
+                "max_tokens": config.llm.max_tokens,
+                "compact_threshold_ratio": config.llm.compact_threshold_ratio,
+                "system_prompt": orchestrator.effective_system_prompt,
+                "is_custom_system_prompt": bool((config.llm.system_prompt or "").strip()),
+                "default_system_prompt": DEFAULT_SYSTEM_PROMPT,
+            },
+            "server": {
+                "host": config.server.host,
+                "port": config.server.port,
+                "public_url": config.server.effective_public_url,
+                "approval_timeout_secs": config.server.approval_timeout_secs,
+            },
+        }
+
+    @app.put("/api/v1/settings/llm")
+    async def api_update_llm(body: UpdateLLMSettingsBody) -> dict[str, Any]:
+        if body.reset_system_prompt:
+            config.llm.system_prompt = None
+        updates = body.model_dump(exclude_none=True, exclude={"reset_system_prompt"})
+        for field_name, val in updates.items():
+            if field_name == "system_prompt":
+                cleaned = str(val).strip()
+                config.llm.system_prompt = None if (not cleaned or cleaned == DEFAULT_SYSTEM_PROMPT.strip()) else cleaned
+            else:
+                setattr(config.llm, field_name, val)
+        orchestrator.reload_llm_client()
+        persisted = _persist_config()
+        payload = {
+            "ok": True,
+            "persisted": persisted,
+            "llm": {
+                "base_url": config.llm.base_url,
+                "model": config.llm.model,
+                "context_window": config.llm.context_window,
+                "vision": config.llm.vision,
+                "temperature": config.llm.temperature,
+                "max_steps": config.llm.max_steps,
+                "max_tokens": config.llm.max_tokens,
+                "compact_threshold_ratio": config.llm.compact_threshold_ratio,
+                "system_prompt": orchestrator.effective_system_prompt,
+                "is_custom_system_prompt": bool((config.llm.system_prompt or "").strip()),
+            },
+        }
+        await events.publish("settings_updated", payload)
+        return payload
+
+    @app.put("/api/v1/settings/machines/{machine_id}/policy")
+    async def api_update_machine_policy(
+        machine_id: str, body: UpdateMachinePolicyBody
+    ) -> dict[str, Any]:
+        machine = registry.get_config(machine_id)
+        if machine is None:
+            raise HTTPException(status_code=404, detail=f"Unknown machine '{machine_id}'")
+        updates = body.model_dump(exclude_none=True)
+        for field_name, val in updates.items():
+            # Tier 2 invariants: shell & files always stay False
+            if machine.tier == 2 and field_name in ("allow_shell", "allow_files"):
+                continue
+            setattr(machine.policy, field_name, val)
+        persisted = _persist_config()
+        payload = {
+            "ok": True,
+            "persisted": persisted,
+            "machine_id": machine.id,
+            "policy": machine.policy.model_dump(mode="json"),
+        }
+        await events.publish("settings_updated", payload)
+        return payload
+
+    @app.websocket("/ws/events")
+    async def ws_events(websocket: WebSocket) -> None:
+        await websocket.accept()
+        queue = events.subscribe()
+        try:
+            # Push initial snapshot immediately
+            await websocket.send_json(
+                {
+                    "type": "snapshot",
+                    "payload": {
+                        "pending_approvals": [
+                            r.model_dump(mode="json")
+                            for r in approvals.list_requests(pending_only=True)
+                        ],
+                        "pending_questions": [
+                            q.model_dump(mode="json")
+                            for q in questions.list_questions(pending_only=True)
+                        ],
+                        "tasks": [
+                            t.model_dump(mode="json") for t in orchestrator.list_tasks(limit=20)
+                        ],
+                    },
+                }
+            )
+            while True:
+                event = await queue.get()
+                await websocket.send_json(event)
+        except WebSocketDisconnect:
+            pass
+        finally:
+            events.unsubscribe(queue)
+
+    # ------------------------------------------------------------------
+    # Static Frontend (Local Web UI)
+    # ------------------------------------------------------------------
+    resolved_static = static_dir or (
+        Path(__file__).resolve().parents[2] / "frontend" / "dist"
+    )
+    if resolved_static.exists() and (resolved_static / "index.html").exists():
+        assets_dir = resolved_static / "assets"
+        if assets_dir.exists():
+            app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+
+        @app.get("/")
+        async def serve_index() -> FileResponse:
+            return FileResponse(resolved_static / "index.html")
+    else:
+
+        @app.get("/")
+        async def serve_placeholder() -> JSONResponse:
+            return JSONResponse(
+                {
+                    "service": "cua-fleet",
+                    "message": "Frontend not built yet. Run `cd frontend && npm install && npm run build`.",
+                    "api": "/api/v1/health",
+                    "mcp": "/mcp",
+                }
+            )
+
+    return app

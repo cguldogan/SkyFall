@@ -1,0 +1,175 @@
+# cua-fleet configuration
+# Copy to config/fleet.yaml and adjust hostnames / Tailscale IPs / Spark LLM URL.
+# Start with: uv run cua-fleet serve --config config/fleet.yaml
+
+server:
+  host: 127.0.0.1
+  port: 8490
+  # Optional public Tailscale HTTPS URL (after `tailscale serve --bg 8490`)
+  # Shown in the Web UI's "On-Device Agents" setup helper.
+  public_url: "http://127.0.0.1:8490"
+  audit_log_path: "~/.local/share/cua-fleet/audit.jsonl"
+  approval_timeout_secs: 300
+
+llm:
+  # DGX Spark OpenAI-compatible inference endpoint (vLLM / SGLang / TensorRT-LLM / llama-server)
+  base_url: "http://dgx-spark:8000/v1"
+  api_key_env: "CUA_FLEET_LLM_API_KEY"
+  api_key_fallback: "local-no-key-required"
+  model: "glm-5.3"
+  context_window: 1000000
+  # Set true if your GLM-5.3 serving endpoint supports image_url blocks (VLM).
+  # When false, cua-fleet stays in accessibility-first text mode (zero image blocks sent to LLM).
+  vision: false
+  temperature: 0.2
+  max_tokens: 4096
+  max_steps: 100
+  # Keeps KV-cache hot and context fast even on 1M context windows
+  max_retained_screenshots: 2
+  default_max_elements: 100
+  default_max_depth: 6
+
+# Caller identities for on-device agents (Claude Code, Codex, OpenCode, scripts)
+# Agents authenticate via `Authorization: Bearer <token>` or Tailscale WhoIs headers.
+callers:
+  - id: "local-dev-agent"
+    description: "Agents running on your Tailscale dev machines"
+    token_env: "CUA_FLEET_AGENT_TOKEN"
+    # Leave empty to allow all non-restricted machines, or list exact machine IDs
+    allowed_machines: []
+    can_delegate: true
+    can_call_direct_tools: true
+
+defaults:
+  # Shell patterns that always require human approval in the Web UI before executing
+  risky_shell_patterns:
+    - '(^|\s)rm\s+-[a-zA-Z]*r'
+    - '(^|\s)sudo(\s|$)'
+    - '(^|\s)(shutdown|reboot|halt|poweroff)(\s|$)'
+    - 'curl\s+.*\|\s*(sh|bash)'
+    - 'wget\s+.*\|\s*(sh|bash)'
+    - '(^|\s)(mkfs|dd|diskutil\s+erase)'
+    - 'chmod\s+777'
+    - '(^|\s)killall(\s|$)'
+  # Paths always denied across all machines
+  denied_paths:
+    - "~/.ssh"
+    - "~/.aws"
+    - "~/.gnupg"
+    - "~/.cua/spaces-credentials.json"
+    - "/etc/shadow"
+
+machines:
+  # ---------------------------------------------------------------------------
+  # Local Mac (this machine) — Tier 2 bounded local cua-driver out of the box!
+  # Lets you test immediately without installing cua-spacesd first.
+  # ---------------------------------------------------------------------------
+  - id: "this-mac"
+    name: "This Mac (Local)"
+    os: "macos"
+    tier: 2
+    transport: "local_driver"
+    cua_driver_path: "cua-driver"
+    tags: ["mac", "local", "controller"]
+    description: "Primary Mac hosting the cua-fleet control plane (local cua-driver)."
+    policy:
+      allow_shell: false
+      allow_files: false
+      allow_foreground: false
+      require_approval_for_actions: true
+      denied_apps:
+        - "com.agilebits.onepassword7"
+        - "com.1password.1password"
+        - "com.apple.keychainaccess"
+        - "com.apple.systempreferences"
+
+  # ---------------------------------------------------------------------------
+  # Second Mac (Tier 1 — Full Dev via cua-spacesd --tailnet)
+  # Run scripts/setup-node-tier1-mac.sh on mac-2 first.
+  # ---------------------------------------------------------------------------
+  - id: "mac-2"
+    name: "Mac #2 (Dev)"
+    os: "macos"
+    tier: 1
+    transport: "spacesd"
+    host: "mac-2"
+    port: 3211
+    # Token is optional when using `cua host setup --tailnet` (Tailscale WhoIs auth)
+    token_env: "CUA_NODE_MAC2_TOKEN"
+    # Optional SSH target used for Tier 1 shell/file fallback when cua Python SDK isn't installed
+    ssh_target: "user@mac-2"
+    tags: ["mac", "dev", "tailscale"]
+    description: "Second macOS workstation on Tailscale running cua-spacesd."
+    policy:
+      allow_shell: true
+      allow_files: true
+      allow_foreground: true
+      require_approval_for_shell: true
+      require_approval_for_foreground: false
+      denied_apps:
+        - "com.1password.1password"
+        - "com.apple.keychainaccess"
+
+  # ---------------------------------------------------------------------------
+  # Windows Workstation (Tier 1 — cua-spacesd --tailnet)
+  # Run scripts/setup-node-tier1-win.ps1 on Windows first.
+  # ---------------------------------------------------------------------------
+  - id: "windows-pc"
+    name: "Windows Workstation"
+    os: "windows"
+    tier: 1
+    transport: "spacesd"
+    host: "windows-pc"
+    port: 3211
+    token_env: "CUA_NODE_WINDOWS_TOKEN"
+    tags: ["windows", "dev", "tailscale"]
+    description: "Windows desktop running cua-spacesd in the interactive logon session."
+    policy:
+      allow_shell: true
+      allow_files: true
+      allow_foreground: true
+      require_approval_for_shell: true
+
+  # ---------------------------------------------------------------------------
+  # Linux Machine (Tier 1 — cua-spacesd --tailnet)
+  # Run scripts/setup-node-tier1-linux.sh on Linux first.
+  # ---------------------------------------------------------------------------
+  - id: "linux-box"
+    name: "Linux Workstation"
+    os: "linux"
+    tier: 1
+    transport: "spacesd"
+    host: "linux-box"
+    port: 3211
+    token_env: "CUA_NODE_LINUX_TOKEN"
+    ssh_target: "user@linux-box"
+    tags: ["linux", "dev", "tailscale"]
+    description: "Linux desktop running cua-spacesd over Tailscale."
+    policy:
+      allow_shell: true
+      allow_files: true
+      allow_foreground: true
+      require_approval_for_shell: true
+
+  # ---------------------------------------------------------------------------
+  # Example Tier 2 Sensitive Machine (Host-Enforced Bounded Mode over SSH)
+  # Zero remote shell/files — target host enforces YAML capability manifest.
+  # Uncomment and point ssh_target at any sensitive Mac/Windows/Linux host.
+  # ---------------------------------------------------------------------------
+  # - id: "sensitive-mac"
+  #   name: "Sensitive Mac (Bounded)"
+  #   os: "macos"
+  #   tier: 2
+  #   transport: "ssh_driver"
+  #   ssh_target: "user@sensitive-mac"
+  #   cua_driver_path: "/Users/user/.local/bin/cua-driver"
+  #   # For Windows Tier 2 over SSH, also set:
+  #   # windows_socket: '\\\\.\\pipe\\cua-driver'
+  #   tags: ["sensitive", "bounded"]
+  #   description: "Sensitive machine running cua-driver in host-enforced bounded mode."
+  #   allowed_callers: ["webui"]   # block autonomous on-device agents by default
+  #   policy:
+  #     allow_shell: false
+  #     allow_files: false
+  #     allow_foreground: false
+  #     require_approval_for_actions: true
