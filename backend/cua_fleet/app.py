@@ -26,6 +26,7 @@ from cua_fleet.mcp_server import build_mcp_router, resolve_caller
 from cua_fleet.policy import ApprovalBroker, PolicyEngine, QuestionBroker
 from cua_fleet.proxy import build_proxy_router
 from cua_fleet.registry import FleetRegistry
+from cua_fleet.stt import LocalWhisperSTT
 
 
 class CreateTaskBody(BaseModel):
@@ -155,6 +156,7 @@ def create_app(
     )
 
     proxy_router = build_proxy_router(registry.get_config)
+    stt = LocalWhisperSTT(model_path=config.server.whisper_model_path)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -170,6 +172,7 @@ def create_app(
             await approvals.cancel_all()
             await questions.cancel_all()
             await registry.close_all()
+            await stt.close()
             proxy_client = getattr(proxy_router, "http_client", None)
             if proxy_client is not None:
                 await proxy_client.aclose()
@@ -185,6 +188,7 @@ def create_app(
     app.state.orchestrator = orchestrator
     app.state.events = events
     app.state.audit = audit
+    app.state.stt = stt
 
     app.add_middleware(GZipMiddleware, minimum_size=1024)
     app.add_middleware(
@@ -221,10 +225,28 @@ def create_app(
                 "context_window": config.llm.context_window,
                 "vision": config.llm.vision,
             },
+            "stt": stt.status(),
             "public_url": config.server.effective_public_url,
             "machines_count": len(config.machines),
             "pending_approvals": len(approvals.list_requests(pending_only=True)),
         }
+
+    @app.post("/api/v1/stt/transcribe")
+    async def api_stt_transcribe(request: Request, lang: str = "auto") -> dict[str, Any]:
+        """Transcribe browser MediaRecorder audio locally via whisper.cpp (no cloud, no LLM)."""
+        if not stt.available:
+            raise HTTPException(
+                status_code=503,
+                detail="Local Whisper STT is unavailable (install whisper-cpp + ffmpeg and set whisper_model_path).",
+            )
+        audio_bytes = await request.body()
+        content_type = request.headers.get("content-type", "audio/webm")
+        try:
+            return await stt.transcribe(audio_bytes, content_type=content_type, language=lang)
+        except ValueError as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Local STT error: {exc}") from exc
 
     @app.get("/api/v1/machines")
     async def api_list_machines() -> list[dict[str, Any]]:

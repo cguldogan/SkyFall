@@ -561,3 +561,40 @@ def test_format_browser_snapshot_exposes_structured_outline_and_refs() -> None:
     assert _loop_target_key("browser_state", {"machine": "win-1", "query": "News"}) == "browser_state:win-1"
 
 
+def test_local_whisper_stt_cleaning_and_endpoint(tmp_path: Path) -> None:
+    from cua_fleet.app import create_app
+    from cua_fleet.stt import _clean_transcript
+    from fastapi.testclient import TestClient
+
+    assert _clean_transcript("  [BLANK_AUDIO] Navigate   to bbc.com [MUSIC] ") == "Navigate to bbc.com"
+
+    cfg = FleetConfig(
+        server={"audit_log_path": str(tmp_path / "audit.jsonl")},  # type: ignore[arg-type]
+        machines=[],
+    )
+    app = create_app(cfg, probe_on_startup=False)
+
+    async def fake_transcribe(audio_bytes: bytes, *, content_type: str = "audio/webm", language: str = "auto"):
+        assert audio_bytes == b"fake-webm-audio"
+        return {"ok": True, "text": "Open BBC News", "duration_ms": 142.5, "engine": "whisper-server"}
+
+    # Stub STT availability and transcription
+    app.state.stt._model_path = tmp_path / "ggml-fake.bin"
+    app.state.stt._model_path.write_bytes(b"0")
+    app.state.stt._server_bin = "/usr/bin/true"
+    app.state.stt._ffmpeg_bin = "/usr/bin/true"
+    app.state.stt.transcribe = fake_transcribe
+
+    with TestClient(app) as client:
+        h = client.get("/api/v1/health").json()
+        assert h["stt"]["available"] is True
+        resp = client.post(
+            "/api/v1/stt/transcribe?lang=auto",
+            content=b"fake-webm-audio",
+            headers={"Content-Type": "audio/webm"},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["text"] == "Open BBC News"
+
+
+

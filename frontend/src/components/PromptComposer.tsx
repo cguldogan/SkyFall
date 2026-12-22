@@ -10,6 +10,7 @@ interface PromptComposerProps {
   autoEnhance: boolean;
   visionSupported: boolean;
   visionOverride: boolean;
+  localSttAvailable?: boolean;
   submitting: boolean;
   enhancing: boolean;
   onTargetChange: (choice: string) => void;
@@ -29,6 +30,7 @@ export const PromptComposer = memo(function PromptComposer({
   autoEnhance,
   visionSupported,
   visionOverride,
+  localSttAvailable = false,
   submitting,
   enhancing,
   onTargetChange,
@@ -47,11 +49,18 @@ export const PromptComposer = memo(function PromptComposer({
   const dictation = useSpeechDictation({
     getBaseText: () => goalRef.current,
     onTextChange: setGoal,
+    localSttAvailable,
   });
 
+  const busy = submitting || enhancing || dictation.transcribing;
+
   const triggerRun = async () => {
-    if (dictation.listening) dictation.stop();
-    const trimmed = goalRef.current.trim();
+    let latestGoal = goalRef.current;
+    if (dictation.listening) {
+      const transcribed = await dictation.stop();
+      if (transcribed !== null) latestGoal = transcribed;
+    }
+    const trimmed = latestGoal.trim();
     if (!trimmed || submitting || enhancing) return;
     let toSubmit = trimmed;
     if (autoEnhance) {
@@ -66,8 +75,12 @@ export const PromptComposer = memo(function PromptComposer({
   };
 
   const triggerEnhance = async () => {
-    if (dictation.listening) dictation.stop();
-    const trimmed = goalRef.current.trim();
+    let latestGoal = goalRef.current;
+    if (dictation.listening) {
+      const transcribed = await dictation.stop();
+      if (transcribed !== null) latestGoal = transcribed;
+    }
+    const trimmed = latestGoal.trim();
     if (!trimmed || submitting || enhancing) return;
     const enhanced = await onEnhance(trimmed);
     if (enhanced) setGoal(enhanced);
@@ -147,13 +160,21 @@ export const PromptComposer = memo(function PromptComposer({
         onChange={(e) => setGoal(e.target.value)}
         onKeyDown={(e) => {
           if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-            triggerRun();
+            void triggerRun();
           }
         }}
       />
       {dictation.statusText && !dictation.error && (
-        <div className="composer-status" role="status" aria-live="polite">
-          {dictation.statusText}
+        <div className="composer-status-row" role="status" aria-live="polite">
+          <span className="composer-status">{dictation.statusText}</span>
+          {dictation.listening && dictation.engine === "local_whisper" && (
+            <div className="mic-meter" aria-label="Live microphone input level">
+              <div
+                className="mic-meter-fill"
+                style={{ width: `${Math.max(4, dictation.audioLevel)}%` }}
+              />
+            </div>
+          )}
         </div>
       )}
       {dictation.error && (
@@ -168,17 +189,23 @@ export const PromptComposer = memo(function PromptComposer({
             type="button"
             className={`btn btn-sm btn-mic ${dictation.listening ? "btn-mic-live" : ""}`}
             onClick={dictation.toggle}
-            disabled={!dictation.supported || submitting || enhancing}
+            disabled={!dictation.supported || submitting || enhancing || dictation.transcribing}
             title={
               !dictation.supported
-                ? "Browser Web Speech API unavailable in this browser"
+                ? "Voice dictation unavailable in this browser"
+                : dictation.transcribing
+                ? "Transcribing locally with Whisper…"
                 : dictation.listening
-                ? "Stop voice dictation"
+                ? "Stop recording & transcribe"
+                : dictation.engine === "local_whisper"
+                ? `Dictate offline with local Whisper (mic permission: ${dictation.permission})`
                 : `Dictate prompt using browser Web Speech API (mic permission: ${dictation.permission})`
             }
             aria-pressed={dictation.listening}
           >
-            {dictation.listening ? (
+            {dictation.transcribing ? (
+              <span>Transcribing…</span>
+            ) : dictation.listening ? (
               <>
                 <span className="mic-pulse" />
                 <span>Stop</span>
@@ -206,18 +233,24 @@ export const PromptComposer = memo(function PromptComposer({
           </button>
           <button
             className="btn btn-sm"
-            onClick={triggerEnhance}
-            disabled={enhancing || submitting || !goal.trim()}
+            onClick={() => void triggerEnhance()}
+            disabled={busy || (!goal.trim() && !dictation.listening)}
             title="Preview an expanded step-by-step prompt before running"
           >
             {enhancing ? "Enhancing…" : "Enhance"}
           </button>
           <button
             className="btn btn-primary"
-            onClick={triggerRun}
-            disabled={submitting || enhancing || !goal.trim()}
+            onClick={() => void triggerRun()}
+            disabled={busy || (!goal.trim() && !dictation.listening)}
           >
-            {enhancing ? "Enhancing…" : submitting ? "Starting…" : "Run Task"}
+            {dictation.transcribing
+              ? "Transcribing…"
+              : enhancing
+              ? "Enhancing…"
+              : submitting
+              ? "Starting…"
+              : "Run Task"}
           </button>
         </div>
       </div>

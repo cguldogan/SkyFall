@@ -1006,6 +1006,7 @@ export function App() {
                   autoEnhance={autoEnhance}
                   visionSupported={Boolean(health?.llm.vision)}
                   visionOverride={visionOverride}
+                  localSttAvailable={Boolean(health?.stt?.available)}
                   submitting={submitting}
                   enhancing={enhancing}
                   onTargetChange={handleTargetChoiceChange}

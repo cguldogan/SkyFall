@@ -16,6 +16,7 @@ class ServerConfig(BaseModel):
     public_url: str | None = None
     audit_log_path: str = "~/.local/share/cua-fleet/audit.jsonl"
     approval_timeout_secs: int = 300
+    whisper_model_path: str | None = None
 
     @property
     def expanded_audit_path(self) -> Path:

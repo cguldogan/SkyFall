@@ -10,6 +10,8 @@ server:
   public_url: "http://127.0.0.1:8490"
   audit_log_path: "~/.local/share/cua-fleet/audit.jsonl"
   approval_timeout_secs: 300
+  # Optional local whisper.cpp model for offline voice dictation in any browser
+  # whisper_model_path: "~/.local/share/whisper/ggml-base.en.bin"
 
 llm:
   # DGX Spark OpenAI-compatible inference endpoint (vLLM / SGLang / TensorRT-LLM / llama-server)

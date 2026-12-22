@@ -262,4 +262,63 @@ describe("useSpeechDictation & PromptComposer", () => {
       expect(onRun).toHaveBeenCalledWith("Enhanced: Open https://www.bbc.com in Chrome")
     );
   });
+
+  it("uses local Whisper MediaRecorder flow when localSttAvailable is true (works in Brave/Firefox)", async () => {
+    // Even without SpeechRecognition at all, local Whisper works via MediaRecorder!
+    delete (window as unknown as Record<string, unknown>).webkitSpeechRecognition;
+
+    const trackStop = vi.fn();
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getUserMedia: vi.fn().mockResolvedValue({
+          getTracks: () => [{ stop: trackStop }],
+        }),
+        enumerateDevices: vi.fn().mockResolvedValue([{ kind: "audioinput" }]),
+      },
+    });
+
+    class MockMediaRecorder {
+      static isTypeSupported = () => true;
+      state = "inactive";
+      mimeType = "audio/webm";
+      ondataavailable: ((ev: { data: Blob }) => void) | null = null;
+      onstop: (() => void) | null = null;
+      start() {
+        this.state = "recording";
+      }
+      stop() {
+        this.state = "inactive";
+        this.ondataavailable?.({ data: new Blob(["fake-audio"], { type: "audio/webm" }) });
+        this.onstop?.();
+      }
+    }
+    (window as unknown as Record<string, unknown>).MediaRecorder = MockMediaRecorder;
+
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ ok: true, text: "Navigate to bbc.com", duration_ms: 180 }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    try {
+      const { onRun } = renderComposer({ localSttAvailable: true });
+      const dictateBtn = screen.getByRole("button", { name: /dictate/i });
+      expect((dictateBtn as HTMLButtonElement).disabled).toBe(false);
+
+      fireEvent.click(dictateBtn);
+      await waitFor(() => {
+        expect(screen.getByRole("status").textContent).toContain("local Whisper");
+      });
+
+      // Clicking Run Task while recording automatically stops, transcribes via /api/v1/stt/transcribe, and submits!
+      fireEvent.click(screen.getByRole("button", { name: /run task/i }));
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledWith("/api/v1/stt/transcribe?lang=auto", expect.anything()));
+      await waitFor(() => expect(onRun).toHaveBeenCalledWith("Navigate to bbc.com"));
+      expect(trackStop).toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+      delete (window as unknown as Record<string, unknown>).MediaRecorder;
+    }
+  });
 });

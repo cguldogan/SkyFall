@@ -137,6 +137,11 @@ export interface HealthSummary {
     context_window: number;
     vision: boolean;
   };
+  stt?: {
+    available: boolean;
+    engine: string | null;
+    model?: string | null;
+  };
   public_url: string;
   machines_count: number;
   pending_approvals: number;

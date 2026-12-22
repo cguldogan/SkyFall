@@ -44,6 +44,7 @@ export interface SpeechRecognitionLike {
 
 export type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
 export type MicPermissionState = "granted" | "prompt" | "denied" | "unsupported" | "unknown";
+export type DictationEngine = "local_whisper" | "web_speech" | "none";
 
 export function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
   if (typeof window === "undefined") return null;
@@ -52,6 +53,31 @@ export function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
     webkitSpeechRecognition?: SpeechRecognitionCtor;
   };
   return w.SpeechRecognition || w.webkitSpeechRecognition || null;
+}
+
+export function canUseMediaRecorder(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof navigator !== "undefined" &&
+    typeof navigator.mediaDevices?.getUserMedia === "function" &&
+    typeof window.MediaRecorder === "function"
+  );
+}
+
+export function pickRecorderMimeType(): string | undefined {
+  if (typeof window === "undefined" || typeof window.MediaRecorder?.isTypeSupported !== "function") {
+    return undefined;
+  }
+  const candidates = [
+    "audio/webm;codecs=opus",
+    "audio/webm",
+    "audio/mp4",
+    "audio/ogg;codecs=opus",
+  ];
+  for (const mime of candidates) {
+    if (window.MediaRecorder.isTypeSupported(mime)) return mime;
+  }
+  return undefined;
 }
 
 export function joinTranscript(base: string, addition: string): string {
@@ -119,13 +145,15 @@ function formatSpeechError(code: string, lang: string): string {
   switch (code) {
     case "not-allowed":
     case "service-not-allowed":
-      return "Microphone/speech permission denied. Allow mic for this site and check OS Privacy -> Microphone.";
+    case "NotAllowedError":
+      return "Microphone permission denied. Allow mic for this site and check OS Privacy -> Microphone.";
     case "no-speech":
       return "No speech detected — check your active microphone input and speak clearly.";
     case "audio-capture":
-      return "No working microphone found or mic is busy (audio-capture).";
+    case "NotFoundError":
+      return "No working microphone found or mic is busy.";
     case "network":
-      return "Browser speech service unreachable (network error). Non-Google Chromium forks (Brave/Arc/etc.) often block Web Speech — try Chrome/Safari or macOS Dictation (Fn Fn).";
+      return "Browser speech service unreachable (network error). Non-Google Chromium forks (Brave/Arc/etc.) block Web Speech — configure local Whisper STT or use Chrome/Safari.";
     case "language-not-supported":
       return `Browser speech recognition does not support language '${lang}'.`;
     default:
@@ -136,30 +164,50 @@ function formatSpeechError(code: string, lang: string): string {
 export interface UseSpeechDictationOptions {
   getBaseText: () => string;
   onTextChange: (nextText: string) => void;
+  localSttAvailable?: boolean;
 }
 
-export function useSpeechDictation({ getBaseText, onTextChange }: UseSpeechDictationOptions) {
-  const supported = getSpeechRecognitionCtor() !== null;
+export function useSpeechDictation({
+  getBaseText,
+  onTextChange,
+  localSttAvailable = false,
+}: UseSpeechDictationOptions) {
+  const canLocal = Boolean(localSttAvailable && canUseMediaRecorder());
+  const canWebSpeech = getSpeechRecognitionCtor() !== null;
+  const engine: DictationEngine = canLocal ? "local_whisper" : canWebSpeech ? "web_speech" : "none";
+  const supported = engine !== "none";
   const isSecure = typeof window === "undefined" ? true : window.isSecureContext !== false;
+
   const [listening, setListening] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
+  const [audioLevel, setAudioLevel] = useState(0);
   const [statusText, setStatusText] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [permission, setPermission] = useState<MicPermissionState>("unknown");
 
+  // Web Speech refs
   const recRef = useRef<SpeechRecognitionLike | null>(null);
-  const baseTextRef = useRef("");
   const userStoppedRef = useRef(false);
   const audioStartedRef = useRef(false);
   const gotTranscriptRef = useRef(false);
   const hadErrorRef = useRef(false);
-  const permissionRef = useRef<MicPermissionState>("unknown");
 
+  // Local MediaRecorder + live AudioContext meter refs
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const mediaChunksRef = useRef<Blob[]>([]);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const meterRafRef = useRef<number | null>(null);
+  const stopPromiseResolveRef = useRef<((val: string | null) => void) | null>(null);
+
+  const baseTextRef = useRef("");
+  const permissionRef = useRef<MicPermissionState>("unknown");
   const onTextChangeRef = useRef(onTextChange);
   onTextChangeRef.current = onTextChange;
   const getBaseTextRef = useRef(getBaseText);
   getBaseTextRef.current = getBaseText;
 
-  // Monitor microphone permission state when Permissions API supports it
+  // Monitor microphone permission state
   useEffect(() => {
     let active = true;
     let statusObj: PermissionStatus | null = null;
@@ -197,21 +245,176 @@ export function useSpeechDictation({ getBaseText, onTextChange }: UseSpeechDicta
     };
   }, []);
 
-  const stop = useCallback(() => {
-    userStoppedRef.current = true;
-    const rec = recRef.current;
-    if (rec) {
-      try {
-        rec.stop();
-      } catch {
-        // ignore if already stopped
-      }
+  const cleanupAudioMeter = useCallback(() => {
+    if (meterRafRef.current !== null) {
+      window.cancelAnimationFrame(meterRafRef.current);
+      meterRafRef.current = null;
     }
-    setListening(false);
-    setStatusText(null);
+    if (audioCtxRef.current) {
+      try {
+        void audioCtxRef.current.close();
+      } catch {
+        // ignore
+      }
+      audioCtxRef.current = null;
+    }
+    setAudioLevel(0);
   }, []);
 
-  const start = useCallback(() => {
+  const cleanupMediaStream = useCallback(() => {
+    cleanupAudioMeter();
+    if (mediaStreamRef.current) {
+      for (const track of mediaStreamRef.current.getTracks()) {
+        try {
+          track.stop();
+        } catch {
+          // ignore
+        }
+      }
+      mediaStreamRef.current = null;
+    }
+  }, [cleanupAudioMeter]);
+
+  const startLocalWhisper = useCallback(async () => {
+    if (typeof window !== "undefined" && window.isSecureContext === false) {
+      setError(
+        "Voice dictation requires a Secure Context (open via http://127.0.0.1:8490, localhost, or https://)."
+      );
+      return;
+    }
+    if (permissionRef.current === "denied") {
+      setError(formatSpeechError("not-allowed", ""));
+      return;
+    }
+
+    setError(null);
+    setStatusText("Opening microphone…");
+    baseTextRef.current = getBaseTextRef.current();
+    mediaChunksRef.current = [];
+
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch (err) {
+      const errName = (err as { name?: string })?.name || String(err);
+      setStatusText(null);
+      setError(formatSpeechError(errName, ""));
+      return;
+    }
+
+    mediaStreamRef.current = stream;
+    permissionRef.current = "granted";
+    setPermission("granted");
+
+    // Wire live AudioContext level meter when available so user sees mic input reacting immediately
+    const AudioCtx =
+      typeof window !== "undefined"
+        ? (window.AudioContext ||
+            (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext)
+        : undefined;
+    if (AudioCtx) {
+      try {
+        const ctx = new AudioCtx();
+        const source = ctx.createMediaStreamSource(stream);
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 256;
+        source.connect(analyser);
+        const buf = new Uint8Array(analyser.frequencyBinCount);
+        audioCtxRef.current = ctx;
+
+        const tick = () => {
+          if (!audioCtxRef.current) return;
+          analyser.getByteTimeDomainData(buf);
+          let sumSq = 0;
+          for (let i = 0; i < buf.length; i++) {
+            const norm = (buf[i] - 128) / 128;
+            sumSq += norm * norm;
+          }
+          const rms = Math.sqrt(sumSq / buf.length);
+          setAudioLevel(Math.min(100, Math.round(rms * 320)));
+          meterRafRef.current = window.requestAnimationFrame(tick);
+        };
+        meterRafRef.current = window.requestAnimationFrame(tick);
+      } catch {
+        // AudioContext optional; MediaRecorder still works without live meter
+      }
+    }
+
+    const mimeType = pickRecorderMimeType();
+    let recorder: MediaRecorder;
+    try {
+      recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+    } catch (err) {
+      cleanupMediaStream();
+      setStatusText(null);
+      setError(`Could not initialize audio recorder: ${String(err)}`);
+      return;
+    }
+
+    recorder.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) {
+        mediaChunksRef.current.push(ev.data);
+      }
+    };
+
+    recorder.onstop = async () => {
+      const chunks = mediaChunksRef.current;
+      mediaChunksRef.current = [];
+      const blobType = recorder.mimeType || mimeType || "audio/webm";
+      mediaRecorderRef.current = null;
+      cleanupMediaStream();
+      setListening(false);
+
+      const blob = new Blob(chunks, { type: blobType });
+      if (blob.size === 0) {
+        setStatusText(null);
+        setError("No audio captured — check your active microphone input.");
+        stopPromiseResolveRef.current?.(null);
+        stopPromiseResolveRef.current = null;
+        return;
+      }
+
+      setTranscribing(true);
+      setStatusText("Transcribing locally (Whisper)…");
+      try {
+        const res = await fetch("/api/v1/stt/transcribe?lang=auto", {
+          method: "POST",
+          headers: { "Content-Type": blobType },
+          body: blob,
+        });
+        if (!res.ok) {
+          const detail = await res.text().catch(() => `HTTP ${res.status}`);
+          setError(`Local transcription failed: ${detail.slice(0, 180)}`);
+          stopPromiseResolveRef.current?.(null);
+          return;
+        }
+        const data = (await res.json()) as { text?: string; duration_ms?: number };
+        const spoken = (data.text || "").trim();
+        if (!spoken) {
+          setError("No speech detected in recording — check your active OS microphone input.");
+          stopPromiseResolveRef.current?.(null);
+          return;
+        }
+        const combined = joinTranscript(baseTextRef.current, spoken);
+        onTextChangeRef.current(combined);
+        stopPromiseResolveRef.current?.(combined);
+      } catch (err) {
+        setError(`Transcription request error: ${String(err)}`);
+        stopPromiseResolveRef.current?.(null);
+      } finally {
+        setTranscribing(false);
+        setStatusText(null);
+        stopPromiseResolveRef.current = null;
+      }
+    };
+
+    mediaRecorderRef.current = recorder;
+    recorder.start(250);
+    setListening(true);
+    setStatusText("Recording (local Whisper) — speak now, click Stop when done");
+  }, [cleanupMediaStream]);
+
+  const startWebSpeech = useCallback(() => {
     const Ctor = getSpeechRecognitionCtor();
     if (!Ctor) {
       setError("Web Speech API is not supported in this browser (try Chrome, Edge, or Safari).");
@@ -307,7 +510,6 @@ export function useSpeechDictation({ getBaseText, onTextChange }: UseSpeechDicta
     recRef.current = rec;
     setListening(true);
     setStatusText("Starting mic…");
-    // Call start() synchronously inside the click handler to preserve browser user-gesture activation
     try {
       rec.start();
     } catch (err) {
@@ -319,7 +521,6 @@ export function useSpeechDictation({ getBaseText, onTextChange }: UseSpeechDicta
       return;
     }
 
-    // Refresh permission & device diagnostics in the background without breaking user-gesture activation
     void queryMicrophonePermission().then((perm) => {
       permissionRef.current = perm;
       setPermission(perm);
@@ -339,17 +540,68 @@ export function useSpeechDictation({ getBaseText, onTextChange }: UseSpeechDicta
     });
   }, []);
 
+  const stop = useCallback((): Promise<string | null> => {
+    userStoppedRef.current = true;
+    const mr = mediaRecorderRef.current;
+    if (mr && mr.state !== "inactive") {
+      return new Promise<string | null>((resolve) => {
+        stopPromiseResolveRef.current = resolve;
+        try {
+          mr.stop();
+        } catch {
+          cleanupMediaStream();
+          setListening(false);
+          setStatusText(null);
+          stopPromiseResolveRef.current = null;
+          resolve(null);
+        }
+      });
+    }
+
+    const rec = recRef.current;
+    if (rec) {
+      try {
+        rec.stop();
+      } catch {
+        // ignore
+      }
+    }
+    setListening(false);
+    setStatusText(null);
+    return Promise.resolve(getBaseTextRef.current());
+  }, [cleanupMediaStream]);
+
+  const start = useCallback(() => {
+    if (engine === "local_whisper") {
+      void startLocalWhisper();
+    } else if (engine === "web_speech") {
+      startWebSpeech();
+    } else {
+      setError("Voice dictation is unavailable in this browser.");
+    }
+  }, [engine, startLocalWhisper, startWebSpeech]);
+
   const toggle = useCallback(() => {
+    if (transcribing) return;
     if (listening) {
-      stop();
+      void stop();
     } else {
       start();
     }
-  }, [listening, start, stop]);
+  }, [listening, transcribing, start, stop]);
 
   useEffect(() => {
     return () => {
       userStoppedRef.current = true;
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+        try {
+          mediaRecorderRef.current.onstop = null;
+          mediaRecorderRef.current.stop();
+        } catch {
+          // ignore
+        }
+      }
+      cleanupMediaStream();
       if (recRef.current) {
         try {
           recRef.current.abort();
@@ -359,13 +611,16 @@ export function useSpeechDictation({ getBaseText, onTextChange }: UseSpeechDicta
         recRef.current = null;
       }
     };
-  }, []);
+  }, [cleanupMediaStream]);
 
   return {
     supported,
+    engine,
     isSecure,
     permission,
     listening,
+    transcribing,
+    audioLevel,
     statusText,
     error,
     start,

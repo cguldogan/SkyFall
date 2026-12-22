@@ -610,9 +610,32 @@ code, pre {
   box-shadow: 0 0 0 1px rgba(248, 113, 113, 0.35);
 }
 
+.composer-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
 .composer-status {
   font-size: 11px;
   color: var(--cyan);
+}
+
+.mic-meter {
+  width: 96px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--panel-alt);
+  border: 1px solid var(--border);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.mic-meter-fill {
+  height: 100%;
+  background: linear-gradient(90deg, var(--green), var(--cyan));
+  transition: width 60ms linear;
 }
 
 .composer-hint {
