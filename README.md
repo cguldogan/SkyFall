@@ -61,6 +61,30 @@ Open **http://127.0.0.1:8490** in your browser.
 
 > **Optional HTTPS over Tailscale:** If you access the Web UI from another device on a private Tailnet, run `./scripts/setup-tailscale-https.sh 8490` to publish over HTTPS (enables WebCodecs H.264 & clipboard in remote browsers).
 
+## Desktop App (Electron + Self-Contained Backend)
+
+SkyFall also includes a thin Electron desktop wrapper in [`desktop/`](desktop/) with:
+
+- **Menu Bar / System Tray** — Live status, pending approval count + desktop notifications, one-click config/log access, **Choose Config File…**, MCP URL copy, **Check for Updates…**, and **Launch at Login**.
+- **Global Emergency Stop** — Press `⌘⇧⎋` (macOS) or `Ctrl+Shift+Esc` (Windows/Linux) from anywhere to immediately cancel all active tasks, approvals, and prompts.
+- **In-App Configuration & Safe Updates** — Configure LLM providers (Ollama, LM Studio, OpenAI, OpenRouter, vLLM/Custom), test connections, add/edit/remove fleet machines, and import/export `fleet.yaml` directly in **Settings** (automatic `.bak` backups and schema-versioned configs live in OS app-data outside the app bundle so upgrades never overwrite your setup).
+- **Self-Contained Packaging & GitHub Releases** — Bundles the Python control plane via PyInstaller + built React UI into `.dmg` (macOS), `.exe` (Windows), or `.AppImage`/`.deb` (Linux). Pushing a `v*` tag triggers [`.github/workflows/release-desktop.yml`](.github/workflows/release-desktop.yml) to build and publish all platforms automatically.
+
+```bash
+cd desktop
+npm install
+
+# Run in dev mode (spawns local uv backend or attaches if already running)
+npm run dev
+
+# Build self-contained desktop installers
+npm run dist:mac     # macOS .dmg + .zip
+npm run dist:win     # Windows NSIS installer + portable .exe
+npm run dist:linux   # Linux AppImage + .deb
+```
+
+Packaged builds automatically initialize their editable `fleet.yaml` in the OS app-data folder on first launch (`~/Library/Application Support/SkyFall/fleet.yaml` on macOS, `%APPDATA%\SkyFall\fleet.yaml` on Windows).
+
 ## Configuring Target Machines
 
 Copy platform-specific setup commands from the **Setup** tab in the Web UI, or use the helper scripts in [`scripts/`](scripts/):

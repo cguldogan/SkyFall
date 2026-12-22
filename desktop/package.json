@@ -1,0 +1,29 @@
+{
+  "name": "skyfall-desktop",
+  "version": "0.1.0",
+  "description": "SkyFall Desktop — Thin Electron control plane app for multi-machine AI computer use",
+  "private": true,
+  "author": "SkyFall Contributors",
+  "license": "MIT",
+  "main": "dist/main.js",
+  "scripts": {
+    "build:ts": "tsc -p tsconfig.json",
+    "build:frontend": "npm --prefix ../frontend run build",
+    "build:backend": "python3 scripts/build-backend.py",
+    "build:icons": "python3 scripts/generate-icons.py",
+    "build": "npm run build:ts",
+    "dev": "npm run build:ts && electron .",
+    "start": "npm run build:ts && electron .",
+    "test": "npm run build:ts && node --test test/*.test.mjs",
+    "pack:mac": "npm run build:frontend && npm run build:backend && npm run build:ts && electron-builder --mac --dir",
+    "dist:mac": "npm run build:frontend && npm run build:backend && npm run build:ts && electron-builder --mac",
+    "dist:win": "npm run build:frontend && npm run build:backend && npm run build:ts && electron-builder --win",
+    "dist:linux": "npm run build:frontend && npm run build:backend && npm run build:ts && electron-builder --linux"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "electron": "^35.1.5",
+    "electron-builder": "^25.1.8",
+    "typescript": "^5.7.2"
+  }
+}

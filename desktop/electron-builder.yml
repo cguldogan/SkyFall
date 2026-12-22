@@ -1,0 +1,64 @@
+appId: dev.skyfall.desktop
+productName: SkyFall
+copyright: Copyright © 2026 SkyFall Contributors
+
+publish:
+  provider: github
+  owner: cguldogan
+  repo: SkyFall
+
+directories:
+  output: release
+  buildResources: assets
+
+files:
+  - dist/**/*
+  - assets/**/*
+  - package.json
+
+extraResources:
+  - from: pyinstaller-dist/cua-fleet-server
+    to: backend
+    filter:
+      - "**/*"
+
+mac:
+  category: public.app-category.developer-tools
+  icon: assets/icon.icns
+  hardenedRuntime: false
+  gatekeeperAssess: false
+  extendInfo:
+    NSMicrophoneUsageDescription: SkyFall uses your microphone for local offline voice dictation via whisper.cpp.
+  target:
+    - target: dmg
+      arch:
+        - arm64
+    - target: zip
+      arch:
+        - arm64
+
+dmg:
+  title: SkyFall
+  artifactName: SkyFall-${version}-${arch}.dmg
+
+win:
+  icon: assets/icon.ico
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  artifactName: SkyFall-Setup-${version}-${arch}.exe
+
+linux:
+  icon: assets/icon.png
+  category: Development
+  target:
+    - AppImage
+    - deb

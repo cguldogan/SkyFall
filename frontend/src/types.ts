@@ -38,6 +38,11 @@ export interface MachineInfo {
   tier: 1 | 2 | 3;
   transport: "spacesd" | "ssh_driver" | "local_driver";
   host: string;
+  port?: number;
+  scheme?: "http" | "https";
+  ssh_target?: string | null;
+  cua_driver_path?: string;
+  token_env?: string | null;
   tags: string[];
   description: string;
   allowed_callers: string[];

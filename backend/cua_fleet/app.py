@@ -4,25 +4,37 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
 
+import httpx
 import yaml
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from cua_fleet.agent import FleetToolExecutor, LLMClient, TaskOrchestrator
 from cua_fleet.agent.loop import SYSTEM_PROMPT as DEFAULT_SYSTEM_PROMPT
 from cua_fleet.audit import AuditLog
-from cua_fleet.config import FleetConfig
+from cua_fleet.config import (
+    CURRENT_SCHEMA_VERSION,
+    FleetConfig,
+    MachineConfig,
+    MachinePolicy,
+    dump_config_yaml,
+    migrate_raw_config,
+    save_config_atomic,
+)
 from cua_fleet.events import EventBus
 from cua_fleet.mcp_server import build_mcp_router, resolve_caller
+from cua_fleet.paths import default_static_dir
 from cua_fleet.policy import ApprovalBroker, PolicyEngine, QuestionBroker
 from cua_fleet.proxy import build_proxy_router
 from cua_fleet.registry import FleetRegistry
@@ -47,6 +59,9 @@ class EnhancePromptBody(BaseModel):
 class UpdateLLMSettingsBody(BaseModel):
     base_url: str | None = None
     model: str | None = None
+    api_key_env: str | None = None
+    api_key_inline: str | None = None
+    clear_api_key: bool = False
     context_window: int | None = None
     vision: bool | None = None
     temperature: float | None = None
@@ -55,6 +70,34 @@ class UpdateLLMSettingsBody(BaseModel):
     compact_threshold_ratio: float | None = None
     system_prompt: str | None = None
     reset_system_prompt: bool = False
+
+
+class TestLLMConnectionBody(BaseModel):
+    base_url: str | None = None
+    model: str | None = None
+    api_key_env: str | None = None
+    api_key_inline: str | None = None
+
+
+class MachineUpsertBody(BaseModel):
+    id: str = Field(..., min_length=1, max_length=64)
+    name: str = Field(..., min_length=1, max_length=120)
+    os: Literal["macos", "windows", "linux"]
+    tier: Literal[1, 2, 3] = 1
+    transport: Literal["spacesd", "ssh_driver", "local_driver"] = "spacesd"
+    host: str | None = None
+    port: int = 3211
+    scheme: Literal["http", "https"] = "http"
+    ssh_target: str | None = None
+    cua_driver_path: str = "cua-driver"
+    token_env: str | None = None
+    tags: list[str] = Field(default_factory=list)
+    description: str = ""
+    probe: bool = True
+
+
+class ConfigImportBody(BaseModel):
+    yaml_text: str = Field(..., min_length=1)
 
 
 class UpdateMachinePolicyBody(BaseModel):
@@ -219,6 +262,8 @@ def create_app(
     async def api_health() -> dict[str, Any]:
         return {
             "ok": True,
+            "version": app.version,
+            "schema_version": config.schema_version,
             "llm": {
                 "base_url": config.llm.base_url,
                 "model": config.llm.model,
@@ -248,30 +293,130 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"Local STT error: {exc}") from exc
 
+    def _serialize_machine(m: MachineConfig) -> dict[str, Any]:
+        h = registry.get_health(m.id)
+        frame = registry.get_latest_frame(m.id)
+        return {
+            "id": m.id,
+            "name": m.name,
+            "os": m.os,
+            "tier": m.tier,
+            "transport": m.transport,
+            "host": m.host or m.ssh_target or "localhost",
+            "port": m.port,
+            "scheme": m.scheme,
+            "ssh_target": m.ssh_target,
+            "cua_driver_path": m.cua_driver_path,
+            "token_env": m.token_env,
+            "tags": m.tags,
+            "description": m.description,
+            "allowed_callers": m.allowed_callers,
+            "policy": m.policy.model_dump(mode="json"),
+            "health": h.model_dump(mode="json") if h else None,
+            "active_owner": registry.active_owner(m.id),
+            "latest_frame": frame.model_dump(mode="json") if frame else None,
+        }
+
+    def _build_machine_config(
+        body: MachineUpsertBody, existing: MachineConfig | None = None
+    ) -> MachineConfig:
+        clean_id = re.sub(r"[^a-zA-Z0-9_-]+", "-", body.id.strip()).strip("-").lower()
+        if not clean_id:
+            raise HTTPException(status_code=422, detail="Machine ID must contain letters or digits.")
+        if existing is not None:
+            policy = existing.policy.model_copy(deep=True)
+        elif body.tier == 2:
+            policy = MachinePolicy(
+                allow_shell=False,
+                allow_files=False,
+                allow_foreground=False,
+                require_approval_for_actions=True,
+            )
+        else:
+            policy = MachinePolicy(
+                allow_shell=True,
+                allow_files=True,
+                allow_foreground=True,
+                require_approval_for_shell=True,
+                require_approval_for_foreground=False,
+            )
+        try:
+            return MachineConfig(
+                id=clean_id,
+                name=body.name.strip(),
+                os=body.os,
+                tier=body.tier,
+                transport=body.transport,
+                host=(body.host or "").strip() or None,
+                port=body.port,
+                scheme=body.scheme,
+                ssh_target=(body.ssh_target or "").strip() or None,
+                cua_driver_path=(body.cua_driver_path or "cua-driver").strip() or "cua-driver",
+                token_env=(body.token_env or "").strip() or None,
+                tags=[t.strip() for t in body.tags if t.strip()],
+                description=body.description.strip(),
+                allowed_callers=list(existing.allowed_callers) if existing else [],
+                policy=policy,
+            )
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @app.get("/api/v1/machines")
     async def api_list_machines() -> list[dict[str, Any]]:
-        out: list[dict[str, Any]] = []
-        for m in registry.list_configs():
-            h = registry.get_health(m.id)
-            frame = registry.get_latest_frame(m.id)
-            out.append(
-                {
-                    "id": m.id,
-                    "name": m.name,
-                    "os": m.os,
-                    "tier": m.tier,
-                    "transport": m.transport,
-                    "host": m.host or m.ssh_target or "localhost",
-                    "tags": m.tags,
-                    "description": m.description,
-                    "allowed_callers": m.allowed_callers,
-                    "policy": m.policy.model_dump(mode="json"),
-                    "health": h.model_dump(mode="json") if h else None,
-                    "active_owner": registry.active_owner(m.id),
-                    "latest_frame": frame.model_dump(mode="json") if frame else None,
-                }
+        return [_serialize_machine(m) for m in registry.list_configs()]
+
+    @app.post("/api/v1/machines", status_code=201)
+    async def api_create_machine(body: MachineUpsertBody) -> dict[str, Any]:
+        machine = _build_machine_config(body)
+        if registry.get_config(machine.id) is not None:
+            raise HTTPException(
+                status_code=409, detail=f"Machine '{machine.id}' already exists."
             )
-        return out
+        try:
+            await registry.upsert_machine(machine)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        persisted = _persist_config()
+        if body.probe:
+            try:
+                await asyncio.wait_for(registry.probe_one(machine.id), timeout=4.0)
+            except Exception:
+                pass
+        data = _serialize_machine(machine)
+        data["persisted"] = persisted
+        return data
+
+    @app.put("/api/v1/machines/{machine_id}")
+    async def api_update_machine(machine_id: str, body: MachineUpsertBody) -> dict[str, Any]:
+        existing = registry.get_config(machine_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail=f"Unknown machine '{machine_id}'")
+        updated_body = body.model_copy(update={"id": machine_id})
+        machine = _build_machine_config(updated_body, existing=existing)
+        try:
+            await registry.upsert_machine(machine)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        persisted = _persist_config()
+        if body.probe:
+            try:
+                await asyncio.wait_for(registry.probe_one(machine.id), timeout=4.0)
+            except Exception:
+                pass
+        data = _serialize_machine(machine)
+        data["persisted"] = persisted
+        return data
+
+    @app.delete("/api/v1/machines/{machine_id}")
+    async def api_delete_machine(machine_id: str) -> dict[str, Any]:
+        try:
+            removed = await registry.remove_machine(machine_id)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if not removed:
+            raise HTTPException(status_code=404, detail=f"Unknown machine '{machine_id}'")
+        persisted = _persist_config()
+        return {"ok": True, "deleted": machine_id, "persisted": persisted}
 
     @app.post("/api/v1/machines/probe")
     async def api_probe_all() -> list[dict[str, Any]]:
@@ -453,19 +598,7 @@ def create_app(
     def _persist_config() -> bool:
         if config_path is None:
             return False
-        data = config.model_dump(mode="json", exclude_none=True)
-        # Never persist inline secret tokens if token_env is present
-        for m in data.get("machines", []):
-            if m.get("token_env"):
-                m.pop("token", None)
-        for c in data.get("callers", []):
-            if c.get("token_env"):
-                c.pop("token", None)
-        config_path.parent.mkdir(parents=True, exist_ok=True)
-        config_path.write_text(
-            yaml.safe_dump(data, sort_keys=False, default_flow_style=False),
-            encoding="utf-8",
-        )
+        save_config_atomic(config, config_path, create_backup=True)
         return True
 
     @app.get("/api/v1/sessions")
@@ -486,10 +619,15 @@ def create_app(
     @app.get("/api/v1/settings")
     async def api_get_settings() -> dict[str, Any]:
         return {
+            "version": app.version,
+            "schema_version": config.schema_version,
             "config_path": str(config_path) if config_path else None,
             "llm": {
                 "base_url": config.llm.base_url,
                 "model": config.llm.model,
+                "api_key_env": config.llm.api_key_env,
+                "api_key_source": config.llm.api_key_source,
+                "has_api_key": config.llm.api_key_source != "fallback",
                 "context_window": config.llm.context_window,
                 "vision": config.llm.vision,
                 "temperature": config.llm.temperature,
@@ -512,11 +650,27 @@ def create_app(
     async def api_update_llm(body: UpdateLLMSettingsBody) -> dict[str, Any]:
         if body.reset_system_prompt:
             config.llm.system_prompt = None
-        updates = body.model_dump(exclude_none=True, exclude={"reset_system_prompt"})
+        if body.clear_api_key:
+            config.llm.api_key_inline = None
+        updates = body.model_dump(
+            exclude_none=True, exclude={"reset_system_prompt", "clear_api_key"}
+        )
         for field_name, val in updates.items():
             if field_name == "system_prompt":
                 cleaned = str(val).strip()
-                config.llm.system_prompt = None if (not cleaned or cleaned == DEFAULT_SYSTEM_PROMPT.strip()) else cleaned
+                config.llm.system_prompt = (
+                    None
+                    if (not cleaned or cleaned == DEFAULT_SYSTEM_PROMPT.strip())
+                    else cleaned
+                )
+            elif field_name == "api_key_inline":
+                cleaned_key = str(val).strip()
+                if cleaned_key:
+                    config.llm.api_key_inline = cleaned_key
+            elif field_name == "api_key_env":
+                cleaned_env = str(val).strip()
+                if cleaned_env:
+                    config.llm.api_key_env = cleaned_env
             else:
                 setattr(config.llm, field_name, val)
         orchestrator.reload_llm_client()
@@ -527,6 +681,9 @@ def create_app(
             "llm": {
                 "base_url": config.llm.base_url,
                 "model": config.llm.model,
+                "api_key_env": config.llm.api_key_env,
+                "api_key_source": config.llm.api_key_source,
+                "has_api_key": config.llm.api_key_source != "fallback",
                 "context_window": config.llm.context_window,
                 "vision": config.llm.vision,
                 "temperature": config.llm.temperature,
@@ -539,6 +696,119 @@ def create_app(
         }
         await events.publish("settings_updated", payload)
         return payload
+
+    @app.post("/api/v1/settings/llm/test")
+    async def api_test_llm(body: TestLLMConnectionBody) -> dict[str, Any]:
+        """Probe an OpenAI-compatible /models endpoint without spending tokens."""
+        base_url = (body.base_url or config.llm.base_url).strip().rstrip("/")
+        target_model = (body.model or config.llm.model).strip()
+        env_var = (body.api_key_env or config.llm.api_key_env).strip()
+        resolved_key = (
+            (body.api_key_inline or "").strip()
+            or config.llm.api_key_inline
+            or os.environ.get(env_var)
+            or config.llm.api_key_fallback
+        )
+        headers: dict[str, str] = {"Accept": "application/json"}
+        if resolved_key:
+            headers["Authorization"] = f"Bearer {resolved_key}"
+
+        t0 = time.monotonic()
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                resp = await client.get(f"{base_url}/models", headers=headers)
+            latency_ms = round((time.monotonic() - t0) * 1000)
+            if resp.status_code >= 400:
+                return {
+                    "ok": False,
+                    "status_code": resp.status_code,
+                    "latency_ms": latency_ms,
+                    "models": [],
+                    "model_found": False,
+                    "error": f"HTTP {resp.status_code}: {resp.text[:240]}",
+                }
+            models: list[str] = []
+            try:
+                payload = resp.json()
+                raw_items = payload.get("data") if isinstance(payload, dict) else payload
+                if isinstance(raw_items, list):
+                    for item in raw_items:
+                        if isinstance(item, dict) and item.get("id"):
+                            models.append(str(item["id"]))
+                        elif isinstance(item, str):
+                            models.append(item)
+            except Exception:
+                pass
+            models = sorted(dict.fromkeys(models))[:100]
+            return {
+                "ok": True,
+                "status_code": resp.status_code,
+                "latency_ms": latency_ms,
+                "models": models,
+                "model_found": bool(target_model and target_model in models),
+                "error": None,
+            }
+        except Exception as exc:
+            latency_ms = round((time.monotonic() - t0) * 1000)
+            return {
+                "ok": False,
+                "status_code": None,
+                "latency_ms": latency_ms,
+                "models": [],
+                "model_found": False,
+                "error": str(exc),
+            }
+
+    @app.get("/api/v1/settings/config/export")
+    async def api_export_config() -> dict[str, Any]:
+        """Export current fleet.yaml with inline secrets stripped for safe sharing/backup."""
+        return {
+            "filename": "fleet.yaml",
+            "schema_version": CURRENT_SCHEMA_VERSION,
+            "yaml_text": dump_config_yaml(config, include_secrets=False),
+        }
+
+    @app.post("/api/v1/settings/config/import")
+    async def api_import_config(body: ConfigImportBody) -> dict[str, Any]:
+        """Validate, migrate, and apply an imported fleet.yaml safely (with automatic .bak backup)."""
+        try:
+            raw = yaml.safe_load(body.yaml_text)
+        except yaml.YAMLError as exc:
+            raise HTTPException(status_code=422, detail=f"Invalid YAML: {exc}") from exc
+        if not isinstance(raw, dict):
+            raise HTTPException(status_code=422, detail="Config root must be a YAML mapping.")
+        migrated, _ = migrate_raw_config(raw)
+        try:
+            parsed = FleetConfig.model_validate(migrated)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=f"Invalid config schema: {exc}") from exc
+
+        # Preserve existing inline API key if imported file omitted it
+        if not parsed.llm.api_key_inline and config.llm.api_key_inline:
+            parsed.llm.api_key_inline = config.llm.api_key_inline
+
+        try:
+            await registry.replace_machines(parsed.machines)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        config.schema_version = CURRENT_SCHEMA_VERSION
+        config.llm = parsed.llm
+        config.callers = parsed.callers
+        config.defaults = parsed.defaults
+        config.server.public_url = parsed.server.public_url
+        config.server.approval_timeout_secs = parsed.server.approval_timeout_secs
+        config.server.whisper_model_path = parsed.server.whisper_model_path
+        orchestrator.reload_llm_client()
+        persisted = _persist_config()
+
+        await events.publish("settings_updated", {"imported": True})
+        return {
+            "ok": True,
+            "persisted": persisted,
+            "machines_count": len(config.machines),
+            "llm_model": config.llm.model,
+        }
 
     @app.put("/api/v1/settings/machines/{machine_id}/policy")
     async def api_update_machine_policy(
@@ -602,9 +872,7 @@ def create_app(
     # ------------------------------------------------------------------
     # Static Frontend (Local Web UI)
     # ------------------------------------------------------------------
-    resolved_static = static_dir or (
-        Path(__file__).resolve().parents[2] / "frontend" / "dist"
-    )
+    resolved_static = static_dir or default_static_dir()
     if resolved_static.exists() and (resolved_static / "index.html").exists():
         assets_dir = resolved_static / "assets"
         if assets_dir.exists():

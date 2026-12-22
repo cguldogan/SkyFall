@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <!-- Monochrome SkyFall twin chevrons + fleet node star for macOS menu bar template icon -->
+  <path d="M13 15L32 34L51 15" stroke="#000000" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" stroke-opacity="0.55"/>
+  <path d="M11 29L32 50L53 29" stroke="#000000" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="32" cy="54" r="4.5" fill="#000000"/>
+</svg>

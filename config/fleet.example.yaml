@@ -1,6 +1,9 @@
-# cua-fleet configuration
-# Copy to config/fleet.yaml and adjust hostnames / Tailscale IPs / Spark LLM URL.
+# SkyFall (cua-fleet) configuration
+# Copy to config/fleet.yaml and adjust your LLM endpoint and target machines,
+# or configure everything directly from the SkyFall Settings UI.
 # Start with: uv run cua-fleet serve --config config/fleet.yaml
+
+schema_version: 1
 
 server:
   host: 127.0.0.1
@@ -14,14 +17,19 @@ server:
   # whisper_model_path: "~/.local/share/whisper/ggml-base.en.bin"
 
 llm:
-  # DGX Spark OpenAI-compatible inference endpoint (vLLM / SGLang / TensorRT-LLM / llama-server)
-  base_url: "http://dgx-spark:8000/v1"
+  # Any OpenAI-compatible inference endpoint:
+  #   Ollama:     http://127.0.0.1:11434/v1
+  #   LM Studio:  http://127.0.0.1:1234/v1
+  #   OpenAI:     https://api.openai.com/v1
+  #   OpenRouter: https://openrouter.ai/api/v1
+  #   vLLM/SGLang: http://your-gpu-host:8000/v1
+  base_url: "http://127.0.0.1:11434/v1"
   api_key_env: "CUA_FLEET_LLM_API_KEY"
   api_key_fallback: "local-no-key-required"
-  model: "glm-5.3"
-  context_window: 1000000
-  # Set true if your GLM-5.3 serving endpoint supports image_url blocks (VLM).
-  # When false, cua-fleet stays in accessibility-first text mode (zero image blocks sent to LLM).
+  model: "qwen2.5:14b"
+  context_window: 128000
+  # Set true if your model supports image_url inputs (vision-language model).
+  # When false, SkyFall stays in accessibility-first text mode (zero image blocks sent to LLM).
   vision: false
   temperature: 0.2
   max_tokens: 4096
@@ -116,7 +124,6 @@ machines:
       allow_files: true
       allow_foreground: true
       require_approval_for_shell: true
-      require_approval_for_foreground: false
       require_approval_for_foreground: false
       denied_apps:
         - "com.1password.1password"

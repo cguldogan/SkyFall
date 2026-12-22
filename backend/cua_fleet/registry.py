@@ -106,6 +106,91 @@ class FleetRegistry:
                     "machine_lease", {"machine_id": machine_id, "owner": None, "active": False}
                 )
 
+    async def upsert_machine(self, machine: MachineConfig) -> MachineConfig:
+        """Add or update a machine in the live fleet without restarting the server."""
+        if machine.id in self._active_owners:
+            raise RuntimeError(
+                f"Machine '{machine.id}' is currently busy with {self._active_owners[machine.id]}"
+            )
+
+        old_adapter = self._adapters.get(machine.id)
+        if old_adapter is not None:
+            try:
+                await old_adapter.close()
+            except Exception:
+                pass
+
+        replaced = False
+        for idx, existing in enumerate(self.config.machines):
+            if existing.id == machine.id:
+                self.config.machines[idx] = machine
+                replaced = True
+                break
+        if not replaced:
+            self.config.machines.append(machine)
+
+        self._adapters[machine.id] = build_adapter(machine, text_only=False)
+        self._locks.setdefault(machine.id, asyncio.Lock())
+        self._health[machine.id] = NodeHealth(
+            machine_id=machine.id,
+            online=False,
+            transport=machine.transport,
+            tier=machine.tier,
+            viewer_mode="spacesd_iframe" if machine.transport == "spacesd" else "scoped_frames",
+            viewer_url=f"/proxy/{machine.id}/viewer/" if machine.transport == "spacesd" else None,
+            error="Not probed yet",
+        )
+        await self._events.publish("machines_updated", {"action": "upsert", "machine_id": machine.id})
+        return machine
+
+    async def remove_machine(self, machine_id: str) -> bool:
+        """Remove a machine from the live fleet."""
+        if machine_id in self._active_owners:
+            raise RuntimeError(
+                f"Machine '{machine_id}' is currently busy with {self._active_owners[machine_id]}"
+            )
+        before = len(self.config.machines)
+        self.config.machines = [m for m in self.config.machines if m.id != machine_id]
+        if len(self.config.machines) == before:
+            return False
+
+        old_adapter = self._adapters.pop(machine_id, None)
+        if old_adapter is not None:
+            try:
+                await old_adapter.close()
+            except Exception:
+                pass
+        self._health.pop(machine_id, None)
+        self._frames.pop(machine_id, None)
+        self._locks.pop(machine_id, None)
+        await self._events.publish("machines_updated", {"action": "delete", "machine_id": machine_id})
+        return True
+
+    async def replace_machines(self, machines: list[MachineConfig]) -> None:
+        """Replace the full machine list safely (used by config import)."""
+        if self._active_owners:
+            busy = ", ".join(sorted(self._active_owners))
+            raise RuntimeError(f"Cannot import config while machines are busy: {busy}")
+        await self.close_all()
+        self.config.machines = list(machines)
+        self._adapters.clear()
+        self._health.clear()
+        self._frames.clear()
+        self._locks.clear()
+        for m in self.config.machines:
+            self._adapters[m.id] = build_adapter(m, text_only=False)
+            self._locks[m.id] = asyncio.Lock()
+            self._health[m.id] = NodeHealth(
+                machine_id=m.id,
+                online=False,
+                transport=m.transport,
+                tier=m.tier,
+                viewer_mode="spacesd_iframe" if m.transport == "spacesd" else "scoped_frames",
+                viewer_url=f"/proxy/{m.id}/viewer/" if m.transport == "spacesd" else None,
+                error="Not probed yet",
+            )
+        await self._events.publish("machines_updated", {"action": "replace"})
+
     async def close_all(self) -> None:
         await asyncio.gather(
             *(a.close() for a in self._adapters.values()), return_exceptions=True

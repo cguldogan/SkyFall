@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { FleetSidebar } from "./components/FleetSidebar";
 import { LiveViewerPane } from "./components/LiveViewerPane";
 import { PromptComposer } from "./components/PromptComposer";
+import { SettingsPanel } from "./components/SettingsPanel";
 import { TaskStepCard } from "./components/TaskStepCard";
 import type {
   ApprovalRequest,
@@ -74,15 +75,17 @@ export function App() {
   // Settings form state
   const [llmBaseUrl, setLlmBaseUrl] = useState("");
   const [llmModel, setLlmModel] = useState("");
-  const [llmCtx, setLlmCtx] = useState(1048576);
+  const [llmApiKeyEnv, setLlmApiKeyEnv] = useState("CUA_FLEET_LLM_API_KEY");
+  const [llmApiKeySource, setLlmApiKeySource] = useState<"inline" | "env" | "fallback">("fallback");
+  const [llmHasApiKey, setLlmHasApiKey] = useState(false);
+  const [llmCtx, setLlmCtx] = useState(128_000);
   const [llmMaxSteps, setLlmMaxSteps] = useState(100);
   const [llmTemp, setLlmTemp] = useState(0.2);
   const [llmVisionDefault, setLlmVisionDefault] = useState(false);
   const [llmSystemPrompt, setLlmSystemPrompt] = useState("");
   const [defaultSystemPrompt, setDefaultSystemPrompt] = useState("");
   const [isCustomPrompt, setIsCustomPrompt] = useState(false);
-  const [savingSettings, setSavingSettings] = useState(false);
-  const [settingsMsg, setSettingsMsg] = useState<string | null>(null);
+  const [activeConfigPath, setActiveConfigPath] = useState<string | null>(null);
   const [policyMachineId, setPolicyMachineId] = useState<string>("");
   const [iframeKey, setIframeKey] = useState(0);
   const [viewerViewOnly, setViewerViewOnly] = useState<boolean>(() =>
@@ -207,10 +210,14 @@ export function App() {
     if (audRes.ok) setAudit(await audRes.json());
     if (sRes.ok) {
       const s = await sRes.json();
+      setActiveConfigPath(typeof s.config_path === "string" ? s.config_path : null);
       if (s.llm) {
         setLlmBaseUrl(s.llm.base_url || "");
         setLlmModel(s.llm.model || "");
-        setLlmCtx(Number(s.llm.context_window || 1048576));
+        setLlmApiKeyEnv(s.llm.api_key_env || "CUA_FLEET_LLM_API_KEY");
+        setLlmApiKeySource(s.llm.api_key_source || "fallback");
+        setLlmHasApiKey(Boolean(s.llm.has_api_key));
+        setLlmCtx(Number(s.llm.context_window || 128_000));
         setLlmMaxSteps(Number(s.llm.max_steps || 100));
         setLlmTemp(Number(s.llm.temperature ?? 0.2));
         setLlmVisionDefault(Boolean(s.llm.vision));
@@ -326,7 +333,13 @@ export function App() {
           } else if (type === "session_updated") {
             const s: SessionSummary = payload;
             setSessions((prev) => ({ ...prev, [s.session_key]: s }));
+          } else if (type === "machines_updated") {
+            void refreshAll();
           } else if (type === "settings_updated") {
+            if (payload?.imported) {
+              void refreshAll();
+              return;
+            }
             // Apply settings deltas in-place instead of refetching all 8 REST endpoints
             if (payload?.llm) {
               setHealth((prev) =>
@@ -674,54 +687,16 @@ export function App() {
     setAudit([]);
   };
 
-  const handleSaveLLMSettings = async (resetPrompt = false) => {
-    setSavingSettings(true);
-    setSettingsMsg(null);
-    try {
-      const res = await fetch("/api/v1/settings/llm", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          base_url: llmBaseUrl.trim(),
-          model: llmModel.trim(),
-          context_window: Number(llmCtx),
-          max_steps: Number(llmMaxSteps),
-          temperature: Number(llmTemp),
-          vision: llmVisionDefault,
-          system_prompt: resetPrompt ? undefined : llmSystemPrompt,
-          reset_system_prompt: resetPrompt,
-        }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        setSettingsMsg(
-          resetPrompt
-            ? "Reset System Prompt to built-in default."
-            : data.persisted
-            ? "LLM & System Prompt settings saved to fleet.yaml and applied live."
-            : "LLM settings applied in memory."
-        );
-      } else {
-        setSettingsMsg(`Failed to save (HTTP ${res.status})`);
-      }
-    } finally {
-      setSavingSettings(false);
-    }
-  };
-
   const handleToggleMachinePolicy = async (
     machine: MachineInfo,
     field: keyof MachineInfo["policy"],
     value: boolean
   ) => {
-    const res = await fetch(`/api/v1/settings/machines/${machine.id}/policy`, {
+    await fetch(`/api/v1/settings/machines/${machine.id}/policy`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ [field]: value }),
     });
-    if (res.ok) {
-      setSettingsMsg(`Updated ${displayMachineName(machine)} policy.`);
-    }
   };
 
   const handleCopyText = useCallback(async (key: string, text: string) => {
@@ -1171,221 +1146,43 @@ export function App() {
             )}
 
             {rightTab === "settings" && (
-              <div className="tab-body scroll-list settings-body">
-                <h3>LLM Inference</h3>
-                <div className="preset-row">
-                  <button
-                    className="btn btn-sm"
-                    onClick={() => {
-                      setLlmBaseUrl("http://dgx-spark:8000/v1");
-                      setLlmModel("glm-5.3");
-                      setLlmCtx(1048576);
-                      setLlmVisionDefault(false);
-                    }}
-                  >
-                    Preset: Local Server
-                  </button>
-                  <button
-                    className="btn btn-sm"
-                    onClick={() => {
-                      setLlmBaseUrl("http://127.0.0.1:4000/v1");
-                      setLlmModel("glm-5.3");
-                      setLlmCtx(1048576);
-                      setLlmVisionDefault(false);
-                    }}
-                  >
-                    Preset: Local LiteLLM
-                  </button>
-                </div>
-
-                <label className="field-label">
-                  Base URL
-                  <input
-                    className="input"
-                    value={privacyMode ? "[redacted-url]" : llmBaseUrl}
-                    readOnly={privacyMode}
-                    onChange={(e) => setLlmBaseUrl(e.target.value)}
-                  />
-                </label>
-                <label className="field-label">
-                  Model ID
-                  <input
-                    className="input"
-                    value={llmModel}
-                    onChange={(e) => setLlmModel(e.target.value)}
-                  />
-                </label>
-                <div className="field-grid">
-                  <label className="field-label">
-                    Context Window
-                    <input
-                      className="input"
-                      type="number"
-                      value={llmCtx}
-                      onChange={(e) => setLlmCtx(Number(e.target.value))}
-                    />
-                  </label>
-                  <label className="field-label">
-                    Max Steps
-                    <input
-                      className="input"
-                      type="number"
-                      value={llmMaxSteps}
-                      onChange={(e) => setLlmMaxSteps(Number(e.target.value))}
-                    />
-                  </label>
-                  <label className="field-label">
-                    Temp
-                    <input
-                      className="input"
-                      type="number"
-                      step="0.1"
-                      value={llmTemp}
-                      onChange={(e) => setLlmTemp(Number(e.target.value))}
-                    />
-                  </label>
-                </div>
-                <label className="checkbox">
-                  <input
-                    type="checkbox"
-                    checked={llmVisionDefault}
-                    onChange={(e) => setLlmVisionDefault(e.target.checked)}
-                  />
-                  Default Vision Enabled (requires VLM endpoint)
-                </label>
-
-                <label className="field-label">
-                  <span>
-                    Agent System Prompt{" "}
-                    <span className="muted">({isCustomPrompt ? "custom" : "default"})</span>
-                  </span>
-                  <textarea
-                    className="textarea sys-prompt-textarea"
-                    rows={8}
-                    value={llmSystemPrompt}
-                    onChange={(e) => setLlmSystemPrompt(e.target.value)}
-                  />
-                </label>
-
-                <div className="preset-row">
-                  <button
-                    className="btn btn-sm btn-primary"
-                    onClick={() => handleSaveLLMSettings(false)}
-                    disabled={savingSettings || privacyMode}
-                  >
-                    {savingSettings ? "Saving…" : "Save LLM & Prompt"}
-                  </button>
-                  <button
-                    className="btn btn-sm"
-                    onClick={() => {
-                      if (defaultSystemPrompt) setLlmSystemPrompt(defaultSystemPrompt);
-                      handleSaveLLMSettings(true);
-                    }}
-                    disabled={savingSettings || privacyMode}
-                  >
-                    Reset Default Prompt
-                  </button>
-                </div>
-
-                <hr className="divider" />
-                <h3>Per-Machine Policy</h3>
-                <select
-                  className="select"
-                  value={policyMachineId}
-                  onChange={(e) => setPolicyMachineId(e.target.value)}
-                >
-                  {machines.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {displayMachineName(m)} (Tier {m.tier})
-                    </option>
-                  ))}
-                </select>
-                {(() => {
-                  const pm = machines.find((m) => m.id === policyMachineId);
-                  if (!pm) return null;
-                  const t2 = pm.tier === 2;
-                  return (
-                    <div className="policy-checks">
-                      <label className="checkbox">
-                        <input
-                          type="checkbox"
-                          checked={pm.policy.allow_shell}
-                          disabled={t2}
-                          onChange={(e) =>
-                            handleToggleMachinePolicy(pm, "allow_shell", e.target.checked)
-                          }
-                        />
-                        Allow Shell {t2 && "(locked OFF for Tier 2)"}
-                      </label>
-                      <label className="checkbox">
-                        <input
-                          type="checkbox"
-                          checked={pm.policy.allow_files}
-                          disabled={t2}
-                          onChange={(e) =>
-                            handleToggleMachinePolicy(pm, "allow_files", e.target.checked)
-                          }
-                        />
-                        Allow Files {t2 && "(locked OFF for Tier 2)"}
-                      </label>
-                      <label className="checkbox">
-                        <input
-                          type="checkbox"
-                          checked={pm.policy.allow_foreground}
-                          onChange={(e) =>
-                            handleToggleMachinePolicy(pm, "allow_foreground", e.target.checked)
-                          }
-                        />
-                        Allow Foreground Input
-                      </label>
-                      <label className="checkbox">
-                        <input
-                          type="checkbox"
-                          checked={pm.policy.require_approval_for_shell}
-                          disabled={t2}
-                          onChange={(e) =>
-                            handleToggleMachinePolicy(
-                              pm,
-                              "require_approval_for_shell",
-                              e.target.checked
-                            )
-                          }
-                        />
-                        Require Approval for Shell
-                      </label>
-                      <label className="checkbox">
-                        <input
-                          type="checkbox"
-                          checked={pm.policy.require_approval_for_foreground}
-                          onChange={(e) =>
-                            handleToggleMachinePolicy(
-                              pm,
-                              "require_approval_for_foreground",
-                              e.target.checked
-                            )
-                          }
-                        />
-                        Require Approval for Foreground
-                      </label>
-                      <label className="checkbox">
-                        <input
-                          type="checkbox"
-                          checked={pm.policy.require_approval_for_actions}
-                          onChange={(e) =>
-                            handleToggleMachinePolicy(
-                              pm,
-                              "require_approval_for_actions",
-                              e.target.checked
-                            )
-                          }
-                        />
-                        Require Approval for GUI Actions
-                      </label>
-                    </div>
-                  );
-                })()}
-                {settingsMsg && <div className="settings-saved">{settingsMsg}</div>}
-              </div>
+              <SettingsPanel
+                privacyMode={privacyMode}
+                machines={machines}
+                displayMachineName={displayMachineName}
+                policyMachineId={policyMachineId}
+                onPolicyMachineIdChange={setPolicyMachineId}
+                onToggleMachinePolicy={handleToggleMachinePolicy}
+                llm={{
+                  baseUrl: llmBaseUrl,
+                  model: llmModel,
+                  apiKeyEnv: llmApiKeyEnv,
+                  apiKeySource: llmApiKeySource,
+                  hasApiKey: llmHasApiKey,
+                  contextWindow: llmCtx,
+                  maxSteps: llmMaxSteps,
+                  temperature: llmTemp,
+                  visionDefault: llmVisionDefault,
+                  systemPrompt: llmSystemPrompt,
+                  defaultSystemPrompt,
+                  isCustomPrompt,
+                  configPath: activeConfigPath,
+                }}
+                onLlmChange={(patch) => {
+                  if (patch.baseUrl !== undefined) setLlmBaseUrl(patch.baseUrl);
+                  if (patch.model !== undefined) setLlmModel(patch.model);
+                  if (patch.apiKeyEnv !== undefined) setLlmApiKeyEnv(patch.apiKeyEnv);
+                  if (patch.apiKeySource !== undefined) setLlmApiKeySource(patch.apiKeySource);
+                  if (patch.hasApiKey !== undefined) setLlmHasApiKey(patch.hasApiKey);
+                  if (patch.contextWindow !== undefined) setLlmCtx(patch.contextWindow);
+                  if (patch.maxSteps !== undefined) setLlmMaxSteps(patch.maxSteps);
+                  if (patch.temperature !== undefined) setLlmTemp(patch.temperature);
+                  if (patch.visionDefault !== undefined) setLlmVisionDefault(patch.visionDefault);
+                  if (patch.systemPrompt !== undefined) setLlmSystemPrompt(patch.systemPrompt);
+                  if (patch.isCustomPrompt !== undefined) setIsCustomPrompt(patch.isCustomPrompt);
+                }}
+                onRefreshAll={refreshAll}
+              />
             )}
 
             {rightTab === "agents" && (

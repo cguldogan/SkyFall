@@ -13,15 +13,16 @@ import httpx
 import uvicorn
 
 from cua_fleet.app import create_app
-from cua_fleet.config import load_config
+from cua_fleet.config import build_starter_config, load_config, save_config_atomic
+from cua_fleet.paths import default_config_path, example_config_path
 
-DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[2] / "config" / "fleet.yaml"
-EXAMPLE_CONFIG_PATH = Path(__file__).resolve().parents[2] / "config" / "fleet.example.yaml"
+DEFAULT_CONFIG_PATH = default_config_path()
+EXAMPLE_CONFIG_PATH = example_config_path()
 
 
 @click.group()
 def main() -> None:
-    """cua-fleet: DGX Spark local LLM multi-machine computer-use control plane."""
+    """SkyFall (cua-fleet): Multi-machine AI computer-use control plane."""
 
 
 @main.command("init-config")
@@ -47,16 +48,41 @@ def init_config(output: str, force: bool) -> None:
 )
 @click.option("--host", default=None, help="Bind host override")
 @click.option("--port", type=int, default=None, help="Bind port override")
-def serve(config: str, host: str | None, port: int | None) -> None:
+@click.option(
+    "--static-dir",
+    type=click.Path(),
+    default=None,
+    help="Optional path to built Web UI static directory (frontend/dist)",
+)
+@click.option(
+    "--auto-init",
+    is_flag=True,
+    default=False,
+    help="Create the config file from fleet.example.yaml if it does not exist yet",
+)
+def serve(
+    config: str,
+    host: str | None,
+    port: int | None,
+    static_dir: str | None,
+    auto_init: bool,
+) -> None:
     """Start the cua-fleet Control Plane, Local Web UI, Live Viewer Proxy, and Fleet MCP server."""
     cfg_path = Path(config).expanduser()
+    example_path = example_config_path()
     if not cfg_path.exists():
-        click.echo(f"Config {cfg_path} not found; falling back to {EXAMPLE_CONFIG_PATH}", err=True)
-        cfg_path = EXAMPLE_CONFIG_PATH
+        if auto_init:
+            starter = build_starter_config()
+            save_config_atomic(starter, cfg_path, create_backup=False)
+            click.echo(f"Initialized starter config at {cfg_path}")
+        else:
+            click.echo(f"Config {cfg_path} not found; falling back to {example_path}", err=True)
+            cfg_path = example_path
     cfg = load_config(cfg_path)
     bind_host = host or cfg.server.host
     bind_port = port or cfg.server.port
-    app = create_app(cfg, config_path=cfg_path)
+    resolved_static = Path(static_dir).expanduser() if static_dir else None
+    app = create_app(cfg, config_path=cfg_path, static_dir=resolved_static)
     click.echo(f"cua-fleet listening on http://{bind_host}:{bind_port}")
     click.echo(f"  Web UI : http://{bind_host}:{bind_port}/")
     click.echo(f"  MCP    : http://{bind_host}:{bind_port}/mcp")
@@ -135,7 +161,7 @@ def mcp_stdio_bridge(url: str, token: str, caller: str) -> None:
 @click.option("--token", default=lambda: os.environ.get("CUA_FLEET_AGENT_TOKEN", ""))
 @click.option("--vision/--no-vision", default=None)
 def run_task(goal: str, machine: str | None, url: str, token: str, vision: bool | None) -> None:
-    """Trigger a GLM-5.3 computer-use task via the running cua-fleet control plane."""
+    """Trigger a computer-use task via the running SkyFall control plane."""
     headers = {"X-Cua-Caller": "cli"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
