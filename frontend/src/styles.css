@@ -605,6 +605,40 @@ code, pre {
   font-family: inherit;
 }
 .textarea:focus { outline: none; border-color: var(--cyan); }
+.textarea-listening {
+  border-color: var(--red);
+  box-shadow: 0 0 0 1px rgba(248, 113, 113, 0.35);
+}
+
+.composer-hint {
+  font-size: 11px;
+  color: var(--amber);
+}
+
+.btn-mic {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.btn-mic-live {
+  border-color: var(--red);
+  background: rgba(248, 113, 113, 0.16);
+  color: #fecaca;
+}
+
+.mic-pulse {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--red);
+  animation: mic-blink 1s ease-in-out infinite;
+}
+
+@keyframes mic-blink {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.35; transform: scale(0.8); }
+}
 
 .composer-footer {
   display: flex;

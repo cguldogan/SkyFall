@@ -1,4 +1,5 @@
-import { memo, useState } from "react";
+import { memo, useRef, useState } from "react";
+import { useSpeechDictation } from "../hooks/useSpeechDictation";
 import type { MachineInfo } from "../types";
 
 interface PromptComposerProps {
@@ -40,9 +41,17 @@ export const PromptComposer = memo(function PromptComposer({
 }: PromptComposerProps) {
   // Local textarea state isolates every keystroke from re-rendering App, Sidebar, LiveViewer, or Step lists!
   const [goal, setGoal] = useState("");
+  const goalRef = useRef(goal);
+  goalRef.current = goal;
+
+  const dictation = useSpeechDictation({
+    getBaseText: () => goalRef.current,
+    onTextChange: setGoal,
+  });
 
   const triggerRun = async () => {
-    const trimmed = goal.trim();
+    if (dictation.listening) dictation.stop();
+    const trimmed = goalRef.current.trim();
     if (!trimmed || submitting || enhancing) return;
     let toSubmit = trimmed;
     if (autoEnhance) {
@@ -57,7 +66,8 @@ export const PromptComposer = memo(function PromptComposer({
   };
 
   const triggerEnhance = async () => {
-    const trimmed = goal.trim();
+    if (dictation.listening) dictation.stop();
+    const trimmed = goalRef.current.trim();
     if (!trimmed || submitting || enhancing) return;
     const enhanced = await onEnhance(trimmed);
     if (enhanced) setGoal(enhanced);
@@ -124,10 +134,12 @@ export const PromptComposer = memo(function PromptComposer({
         </div>
       </div>
       <textarea
-        className="textarea"
+        className={`textarea ${dictation.listening ? "textarea-listening" : ""}`}
         rows={3}
         placeholder={
-          autoEnhance
+          dictation.listening
+            ? "Listening… speak your command (click Stop or ⌘+Enter to run)"
+            : autoEnhance
             ? "Describe your goal (Auto-enhance ON — will expand automatically on Run)…"
             : "Describe what the agent should do across your fleet…"
         }
@@ -139,9 +151,50 @@ export const PromptComposer = memo(function PromptComposer({
           }
         }}
       />
+      {dictation.error && <div className="composer-hint">{dictation.error}</div>}
       <div className="composer-footer">
         <span className="muted">⌘+Enter to run</span>
         <div className="panel-header-actions">
+          <button
+            type="button"
+            className={`btn btn-sm btn-mic ${dictation.listening ? "btn-mic-live" : ""}`}
+            onClick={dictation.toggle}
+            disabled={!dictation.supported || submitting || enhancing}
+            title={
+              !dictation.supported
+                ? "Browser Web Speech API unavailable in this browser"
+                : dictation.listening
+                ? "Stop voice dictation"
+                : "Dictate prompt using browser Web Speech API (no LLM call)"
+            }
+            aria-pressed={dictation.listening}
+          >
+            {dictation.listening ? (
+              <>
+                <span className="mic-pulse" />
+                <span>Stop</span>
+              </>
+            ) : (
+              <>
+                <svg
+                  width="13"
+                  height="13"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+                  <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                  <line x1="12" x2="12" y1="19" y2="22" />
+                </svg>
+                <span>Dictate</span>
+              </>
+            )}
+          </button>
           <button
             className="btn btn-sm"
             onClick={triggerEnhance}
