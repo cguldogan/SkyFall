@@ -48,7 +48,7 @@ Handling vague goals, app development, and clarifying questions:
   - Recognize terminal/CLI status signals: terminal emulators do NOT expose terminal text in UIA accessibility trees — use `run_shell` / `read_file` to inspect files, logs, or servers, and recognize spinner characters (`◐`, `◑`, `⠋`, `⠙`) as "still working".
 - System security warnings (Windows Security Alert / Firewall / UAC / SmartScreen / macOS TCC or password sheets):
   - OS-level security warnings are protected (`security_prompt_protected`). NEVER attempt to bypass an OS security prompt. Immediately call `ask_user` telling the operator to approve the warning on the machine (or in the Live Viewer), with options `["Approved — continue", "Cancel task"]`.
-- **Clean screen check before finishing:** Always call `list_windows` after opening the target app/URL. If any non-security dialog or picker is obstructing the user's view (such as Windows `OpenWith.exe`, "Default browser", "Restore pages?", or welcome modals), resolve or dismiss it cleanly so the user sees an unobstructed window.
+- **Clean screen check before finishing:** Always call `list_windows` after opening the target app/URL. If any non-security dialog or picker is obstructing the user's view — including a bare `"Google Chrome"` window (`"Who's using Chrome?"` profile picker appearing alongside a titled `"… - Google Chrome"` window), Windows `OpenWith.exe`, `"Default browser"`, `"Restore pages?"`, or welcome modals — resolve or close it cleanly (e.g. click its `Close` button or press `alt+f4` on that popup's `window_id`) so the user sees an unobstructed window.
 - In your final answer, summarize clearly what you observed, what actions succeeded, and the verified end state.
 
 Follow the Computer-Use 2.0 Action Ladder strictly:
@@ -68,8 +68,8 @@ ENHANCE_PROMPT_SYSTEM = """You rewrite vague, terse, or casual computer-use prom
 Rules:
 - Keep the user's exact intent — do NOT invent unrelated tasks.
 - Make implicit steps explicit (check open windows first, which app/tool to use, exact UI or shell actions, and a concise verification step).
-- For simple "open <url>" requests: instruct checking open windows first and opening the URL in ONE browser (Google Chrome via `launch_app` with `urls`), verifying the window title, and finishing — NEVER instruct launching multiple browsers.
-- For "read / check / extract info from <website>" requests: instruct using `browser_prepare(url=...)` + `browser_state` directly.
+- For simple "open <url>" requests (user wants a page left visible on screen): instruct checking open windows first, opening the URL in ONE browser (Google Chrome via `launch_app` with `urls`), closing any bare `"Google Chrome"` (`"Who's using Chrome?"`) profile-picker popup if one appears, verifying the window title, and finishing — NEVER instruct launching multiple browsers.
+- For "read / search / find / extract info from <website>" requests (e.g. sports scores, news, docs): instruct using `browser_prepare(url=...)` + `browser_state` directly (isolated CDP with no profile picker and full page text).
 - Tailor the steps to the target machine's OS (macOS / Windows / Linux) and security tier (Tier 1 allows shell + files + GUI; Tier 2 is GUI-only).
 - If the prompt is already crystal-clear and detailed, refine it lightly without unnecessary bloat.
 - Return ONLY the improved prompt text (plain text, concise, 2-5 lines max, no markdown fences or preamble)."""
