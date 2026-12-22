@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import itertools
 import time
+import uuid
 from typing import Any
 from urllib.parse import unquote
 
@@ -191,9 +193,26 @@ class SpacesdAdapter(NodeAdapter):
     async def run_shell(self, command: str, timeout_secs: int = 60) -> ShellResult:
         if not self.config.policy.allow_shell:
             raise TierViolationError(f"Shell disabled by policy on '{self.config.id}'")
+        # Stay safely below cua-spacesd's 300s idle driver session TTL
+        capped_timeout = max(1, min(240, int(timeout_secs)))
         if self.config.os == "windows":
+            prelude = (
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+                "$OutputEncoding = [System.Text.Encoding]::UTF8; "
+                "$ProgressPreference = 'SilentlyContinue';\n"
+            )
+            encoded = base64.b64encode((prelude + command).encode("utf-16le")).decode("ascii")
             shell_bin = "powershell.exe"
-            shell_args = ["-NoProfile", "-NonInteractive", "-Command", command]
+            shell_args = [
+                "-NoProfile",
+                "-NonInteractive",
+                "-InputFormat",
+                "None",
+                "-OutputFormat",
+                "Text",
+                "-EncodedCommand",
+                encoded,
+            ]
         else:
             shell_bin = "/bin/sh"
             shell_args = ["-lc", command]
@@ -201,7 +220,7 @@ class SpacesdAdapter(NodeAdapter):
         body = encode_start_process_request(
             command=shell_bin,
             args=shell_args,
-            timeout_secs=timeout_secs,
+            timeout_secs=capped_timeout,
             kill_on_disconnect=True,
         )
         try:
@@ -209,7 +228,7 @@ class SpacesdAdapter(NodeAdapter):
                 "/cua.env.v1.ProcessService/StartProcess",
                 headers=self._grpc_web_headers(),
                 content=body,
-                timeout=float(timeout_secs) + 15.0,
+                timeout=float(capped_timeout) + 15.0,
             )
             resp.raise_for_status()
             parsed = decode_start_process_stream(resp.content)
@@ -234,7 +253,7 @@ class SpacesdAdapter(NodeAdapter):
                     stdout=parsed.stdout.decode("utf-8", errors="replace"),
                     stderr=(
                         parsed.stderr.decode("utf-8", errors="replace")
-                        + f"\nCommand timed out after {timeout_secs}s"
+                        + f"\nCommand timed out after {capped_timeout}s"
                     ).strip(),
                 )
             rc = 0 if parsed.exit_code is None else parsed.exit_code
@@ -246,6 +265,39 @@ class SpacesdAdapter(NodeAdapter):
             )
         except Exception as exc:
             return ShellResult(ok=False, returncode=1, stderr=f"spacesd ProcessService error: {exc}")
+
+    async def run_shell_background(self, command: str) -> ShellResult:
+        """Deterministically launch a detached shell script with log files (zero LLM quoting)."""
+        if not self.config.policy.allow_shell:
+            raise TierViolationError(f"Shell disabled by policy on '{self.config.id}'")
+        job_id = uuid.uuid4().hex[:8]
+        cmd_b64 = base64.b64encode(command.encode("utf-8")).decode("ascii")
+        if self.config.os == "windows":
+            launcher = (
+                f"$job = 'cua-bg-{job_id}';\n"
+                f"$script = Join-Path $env:TEMP \"$job.ps1\";\n"
+                f"$outLog = Join-Path $env:TEMP \"$job.out.log\";\n"
+                f"$errLog = Join-Path $env:TEMP \"$job.err.log\";\n"
+                f"$prelude = \"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+                f"$OutputEncoding = [System.Text.Encoding]::UTF8; "
+                f"$ProgressPreference = 'SilentlyContinue';`n\";\n"
+                f"$body = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{cmd_b64}'));\n"
+                f"[System.IO.File]::WriteAllText($script, $prelude + $body, (New-Object System.Text.UTF8Encoding($false)));\n"
+                f"$p = Start-Process -FilePath 'powershell.exe' "
+                f"-ArgumentList @('-NoProfile','-NonInteractive','-InputFormat','None','-OutputFormat','Text','-File',$script) "
+                f"-RedirectStandardOutput $outLog -RedirectStandardError $errLog -WindowStyle Hidden -PassThru;\n"
+                f"[pscustomobject]@{{ job_id=$job; pid=$p.Id; log_path=$outLog; stderr_path=$errLog; script_path=$script }} | ConvertTo-Json -Compress"
+            )
+        else:
+            launcher = (
+                f"JOB='cua-bg-{job_id}'; "
+                f"SCRIPT=\"/tmp/$JOB.sh\"; LOG=\"/tmp/$JOB.log\"; "
+                f"printf '%s' '{cmd_b64}' | base64 -d > \"$SCRIPT\" && chmod +x \"$SCRIPT\" && "
+                f"nohup /bin/sh \"$SCRIPT\" >\"$LOG\" 2>&1 </dev/null & "
+                f"PID=$!; "
+                f"printf '{{\"job_id\":\"%s\",\"pid\":%s,\"log_path\":\"%s\",\"script_path\":\"%s\"}}\\n' \"$JOB\" \"$PID\" \"$LOG\" \"$SCRIPT\""
+            )
+        return await self.run_shell(launcher, timeout_secs=20)
 
     async def read_file(self, path: str) -> str:
         if not self.config.policy.allow_files:

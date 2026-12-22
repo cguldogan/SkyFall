@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import os
 import re
 from pathlib import PurePosixPath
@@ -26,8 +27,11 @@ MUTATING_GUI_TOOLS = {
     "press_key",
     "scroll",
     "invoke_menu",
+    "browser_prepare",
     "browser_act",
 }
+
+BROWSER_APP_HINTS = ("chrome", "chromium", "msedge", "edge", "brave")
 
 SHELL_TOOLS = {"run_shell"}
 FILE_TOOLS = {"read_file", "write_file"}
@@ -74,9 +78,23 @@ class PolicyEngine:
             return PolicyDecision(action=PolicyAction.ALLOW, reason="Safe local control tool")
 
         if machine is None:
+            raw_mid = str(arguments.get("machine") or "").strip()
+            valid_ids = [m.id for m in self._config.machines]
+            hint = ""
+            if raw_mid and valid_ids:
+                close = difflib.get_close_matches(raw_mid, valid_ids, n=1, cutoff=0.45)
+                if close:
+                    hint = f" Did you mean '{close[0]}'?"
+                hint += f" Valid machine IDs: {', '.join(valid_ids)}."
+            elif valid_ids:
+                hint = f" Valid machine IDs: {', '.join(valid_ids)}."
             return PolicyDecision(
                 action=PolicyAction.DENY,
-                reason="Target machine is required and must exist in fleet.yaml",
+                reason=(
+                    f"Unknown or missing target machine '{raw_mid}'.{hint}"
+                    if raw_mid
+                    else f"Target machine is required and must exist in fleet.yaml.{hint}"
+                ),
                 risk_level="medium",
             )
 
@@ -171,6 +189,17 @@ class PolicyEngine:
                         reason=f"Application '{app_ref}' is not in allowed_apps for '{machine.id}'",
                         risk_level="high",
                     )
+
+        if tool == "browser_prepare" and pol.allowed_apps:
+            if not any(
+                any(h in a.lower() for h in BROWSER_APP_HINTS)
+                for a in pol.allowed_apps
+            ):
+                return PolicyDecision(
+                    action=PolicyAction.DENY,
+                    reason=f"Browser automation is not permitted by allowed_apps on '{machine.id}'",
+                    risk_level="high",
+                )
 
         # 4. Foreground input check
         delivery_mode = str(arguments.get("delivery_mode") or "background").lower()

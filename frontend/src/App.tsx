@@ -564,7 +564,7 @@ export function App() {
         body: JSON.stringify({
           goal: trimmed,
           target_machine,
-          vision: visionOverride,
+          vision: Boolean(health?.llm.vision && visionOverride),
           auto_approve: autoApprove,
           continue_session: keepContext,
           wait: false,
@@ -1252,20 +1252,29 @@ export function App() {
                       />
                       Auto-approve
                     </label>
-                    <label className="checkbox">
+                    <label
+                      className="checkbox"
+                      title={
+                        health?.llm.vision
+                          ? "Send screenshots to the vision-language model"
+                          : "Disabled: active model is configured as text-only (enable Vision in Settings for VLMs)"
+                      }
+                      style={{ opacity: health?.llm.vision ? 1 : 0.55 }}
+                    >
                       <input
                         type="checkbox"
-                        checked={visionOverride}
+                        checked={Boolean(health?.llm.vision && visionOverride)}
+                        disabled={!health?.llm.vision}
                         onChange={(e) => setVisionOverride(e.target.checked)}
                       />
-                      Vision
+                      {health?.llm.vision ? "Vision" : "Vision (VLM only)"}
                     </label>
                   </div>
                 </div>
                 <textarea
                   className="textarea"
                   rows={3}
-                  placeholder="Describe what GLM-5.3 should do across your network…"
+                  placeholder="Describe what the agent should do across your fleet…"
                   value={goal}
                   onChange={(e) => setGoal(e.target.value)}
                   onKeyDown={(e) => {
@@ -1281,7 +1290,7 @@ export function App() {
                       className="btn btn-sm"
                       onClick={handleEnhancePrompt}
                       disabled={enhancing || submitting || !goal.trim()}
-                      title="Ask GLM-5.3 to expand a vague or short prompt into clear step-by-step instructions"
+                      title="Ask the LLM to expand a vague or short prompt into clear step-by-step instructions"
                     >
                       {enhancing ? "Thinking…" : "Enhance"}
                     </button>

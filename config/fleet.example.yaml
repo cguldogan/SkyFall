@@ -51,6 +51,15 @@ defaults:
     - '(^|\s)(mkfs|dd|diskutil\s+erase)'
     - 'chmod\s+777'
     - '(^|\s)killall(\s|$)'
+    # Windows destructive & obfuscated PowerShell patterns
+    - '\bRemove-Item\b[^\n]*-(?:Recurse|r)\b'
+    - '\b(?:Stop|Restart)-Computer\b'
+    - '\bFormat-(?:Volume|Disk)\b'
+    - '\bClear-Disk\b'
+    - '\breg(?:\.exe)?\s+delete\b'
+    - '\b(?:irm|Invoke-RestMethod|iwr|Invoke-WebRequest)\b[^\n]*\|\s*(?:iex|Invoke-Expression)\b'
+    - '\b(?:iex|Invoke-Expression)\b'
+    - '(?:^|\s)-(?:e|en|enc|enco|encodedcommand)\b'
   # Paths always denied across all machines
   denied_paths:
     - "~/.ssh"
@@ -106,6 +115,7 @@ machines:
       allow_foreground: true
       require_approval_for_shell: true
       require_approval_for_foreground: false
+      require_approval_for_foreground: false
       denied_apps:
         - "com.1password.1password"
         - "com.apple.keychainaccess"
@@ -129,6 +139,7 @@ machines:
       allow_files: true
       allow_foreground: true
       require_approval_for_shell: true
+      require_approval_for_foreground: false
 
   # ---------------------------------------------------------------------------
   # Linux Machine (Tier 1 — cua-spacesd --tailnet)
@@ -150,6 +161,7 @@ machines:
       allow_files: true
       allow_foreground: true
       require_approval_for_shell: true
+      require_approval_for_foreground: false
 
   # ---------------------------------------------------------------------------
   # Example Tier 2 Sensitive Machine (Host-Enforced Bounded Mode over SSH)

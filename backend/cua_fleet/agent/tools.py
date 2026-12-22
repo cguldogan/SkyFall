@@ -1,17 +1,19 @@
-"""Compact 14-tool fleet schema and unified policy-gated executor.
+"""Compact fleet tool schema and unified policy-gated executor.
 
-Shared by BOTH the DGX Spark GLM-5.3 agent loop and the Fleet MCP server for
+Shared by BOTH the LLM agent orchestrator loop and the Fleet MCP server for
 on-device agents, ensuring identical policy enforcement, approvals, leases,
-frame caching, and audit logging.
+browser CDP binding caches, frame caching, and audit logging.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from typing import Any
 
+from cua_fleet.adapters.base import extract_structured_content
 from cua_fleet.audit import AuditLog
 from cua_fleet.config import FleetConfig
 from cua_fleet.models import (
@@ -40,9 +42,144 @@ KNOWN_CODING_AGENTS = [
     "gh",
 ]
 
+_DOUBLE_WRAPPED_PS_RE = re.compile(
+    r"^\s*(?:powershell|pwsh)(?:\.exe)?\b[^\n]*?(?:-Command|-c)\s+\"[^\n]*\$",
+    re.IGNORECASE,
+)
+_WINDOW_LINE_PID_RE = re.compile(r"pid[=:]\s*(\d+)", re.IGNORECASE)
+_WINDOW_LINE_WID_RE = re.compile(r"window_id[=:]\s*(0x[0-9a-fA-F]+|\d+)", re.IGNORECASE)
+
+
+def _normalize_window_id(raw: Any) -> str:
+    """Clean LLM-corrupted window_id strings like '590 \"590688\"' or '5 Google Chrome'."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    if s.isdigit():
+        return s
+    if re.fullmatch(r"0x[0-9a-fA-F]+", s):
+        return str(int(s, 16))
+    quoted = re.findall(r'"(\d+)"', s)
+    if quoted:
+        return max(quoted, key=len)
+    hex_m = re.search(r"\b(0x[0-9a-fA-F]+)\b", s)
+    if hex_m:
+        return str(int(hex_m.group(1), 16))
+    nums = re.findall(r"\b(\d+)\b", s)
+    if nums:
+        return max(nums, key=len)
+    return s
+
+
+def _window_id_to_int(wid: str) -> int | str:
+    norm = _normalize_window_id(wid)
+    if norm.isdigit():
+        return int(norm)
+    return norm
+
+
+def _find_window_for_pid(win_outcome: ToolOutcome, target_pid: int) -> str | None:
+    """Extract first window_id belonging to target_pid from list_windows output."""
+    sc = extract_structured_content(win_outcome)
+    windows = sc.get("windows") if isinstance(sc, dict) else None
+    if isinstance(windows, list):
+        for w in windows:
+            if not isinstance(w, dict):
+                continue
+            try:
+                wpid = int(w.get("pid", -1))
+            except (TypeError, ValueError):
+                continue
+            if wpid == target_pid and w.get("window_id") is not None:
+                return _normalize_window_id(w["window_id"])
+
+    text = win_outcome.text or ""
+    for line in text.splitlines():
+        pm = _WINDOW_LINE_PID_RE.search(line)
+        wm = _WINDOW_LINE_WID_RE.search(line)
+        if pm and wm:
+            try:
+                if int(pm.group(1)) == target_pid:
+                    return _normalize_window_id(wm.group(1))
+            except ValueError:
+                continue
+    return None
+
+
+def _extract_binding(bind_outcome: ToolOutcome) -> tuple[str | None, str | None, list[dict[str, Any]]]:
+    """Extract (target_id, tab_id, tabs) from get_browser_state bind-mode response."""
+    sc = extract_structured_content(bind_outcome)
+    target_id: str | None = None
+    tab_id: str | None = None
+    tabs: list[dict[str, Any]] = []
+
+    if isinstance(sc, dict):
+        if isinstance(sc.get("target_id"), str) and sc["target_id"]:
+            target_id = sc["target_id"]
+        raw_tabs = sc.get("tabs")
+        if isinstance(raw_tabs, list):
+            tabs = [t for t in raw_tabs if isinstance(t, dict)]
+            # Prefer active == True, else first tab
+            for t in tabs:
+                if t.get("active") is True and t.get("tab_id"):
+                    tab_id = str(t["tab_id"])
+                    break
+            if not tab_id and tabs and tabs[0].get("tab_id"):
+                tab_id = str(tabs[0]["tab_id"])
+
+    text = bind_outcome.text or ""
+    if not target_id:
+        m = re.search(r"target_id[=:\s\"']+([A-Za-z0-9_.:-]+)", text)
+        if m:
+            target_id = m.group(1)
+    if not tab_id:
+        m = re.search(r"tab_id[=:\s\"']+([A-Za-z0-9_.:-]+)", text)
+        if m:
+            tab_id = m.group(1)
+
+    return target_id, tab_id, tabs
+
+
+def _is_stale_window_or_fg_lock(outcome: ToolOutcome) -> bool:
+    if outcome.ok:
+        return False
+    low = f"{outcome.text or ''} {outcome.error or ''}".lower()
+    return any(
+        needle in low
+        for needle in (
+            "no window with window_id",
+            "window not found",
+            "invalid window_id",
+            "stale window",
+            "foreground_unavailable",
+        )
+    )
+
+
+def _needs_foreground_escalation(outcome: ToolOutcome) -> bool:
+    if outcome.ok:
+        return False
+    if isinstance(outcome.escalation, dict):
+        esc_str = json.dumps(outcome.escalation).lower()
+        if "foreground" in esc_str:
+            return True
+    low = f"{outcome.text or ''} {outcome.error or ''}".lower()
+    return "background_unavailable" in low and "foreground" in low
+
+
+def _truncate_window_list(text: str, max_lines: int = 25, max_chars: int = 1800) -> str:
+    lines = [ln for ln in (text or "").splitlines() if ln.strip()]
+    if len(lines) > max_lines:
+        extra = len(lines) - max_lines
+        lines = lines[:max_lines] + [f"... ({extra} more windows omitted)"]
+    joined = "\n".join(lines)
+    if len(joined) > max_chars:
+        return joined[:max_chars] + "\n... [truncated]"
+    return joined
+
 
 def build_fleet_tool_definitions() -> list[dict[str, Any]]:
-    """Return the compact 14-tool JSON schemas (MCP-compatible inputSchema format)."""
+    """Return the compact fleet tool JSON schemas (MCP-compatible inputSchema format)."""
     return [
         {
             "name": "list_machines",
@@ -66,9 +203,11 @@ def build_fleet_tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "launch_app",
             "description": (
-                "Launch an application on a target machine. Pass `app` (or `name` / `bundle_id` / `path`): "
-                "on macOS e.g. 'com.apple.Calculator' or 'Calculator'; on Windows e.g. 'calc.exe' or 'Notepad'; "
-                "on Linux an executable name or path."
+                "Launch an application or open URLs on a target machine. Pass `app` (or `name` / `bundle_id` / `path` / `aumid`) "
+                "and optional `urls` (to open a page and leave it open for the user). "
+                "macOS examples: 'com.apple.Calculator', 'Google Chrome'; "
+                "Windows examples: 'wt.exe' (Windows Terminal), 'pwsh.exe', 'chrome.exe', 'msedge.exe', 'calc.exe', 'notepad.exe'; "
+                "Linux: executable name or path. For reading/interacting with web pages as an agent, prefer `browser_prepare`."
             ),
             "inputSchema": {
                 "type": "object",
@@ -79,6 +218,16 @@ def build_fleet_tool_definitions() -> list[dict[str, Any]]:
                     "path": {"type": "string", "description": "Explicit executable path"},
                     "bundle_id": {"type": "string", "description": "macOS bundle ID"},
                     "aumid": {"type": "string", "description": "Windows AppUserModelID"},
+                    "urls": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional URLs to open in the launched browser/app (stays open after task ends)",
+                    },
+                    "additional_arguments": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional extra CLI arguments for the launched app",
+                    },
                 },
                 "required": ["machine"],
             },
@@ -211,15 +360,28 @@ def build_fleet_tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "run_shell",
             "description": (
-                "Run a shell command on a Tier 1 machine (Computer-Use 2.0: prefer shell over GUI when faster). "
-                "Forbidden on Tier 2 sensitive machines."
+                "Run a shell command on a Tier 1 machine (forbidden on Tier 2 sensitive machines). "
+                "On Windows, `command` ALREADY runs directly as a PowerShell script (UTF-8, -EncodedCommand) — "
+                "NEVER wrap it in `powershell -Command \"...\"`. "
+                "Set `background=true` for long-running commands (e.g. `claude -p`, builds, dev servers) to launch "
+                "detached and get `{pid, log_path}` immediately, then use `wait` + `read_file` to track progress."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "machine": {"type": "string"},
                     "command": {"type": "string"},
-                    "timeout_secs": {"type": "integer", "default": 60},
+                    "timeout_secs": {
+                        "type": "integer",
+                        "default": 60,
+                        "minimum": 1,
+                        "maximum": 240,
+                    },
+                    "background": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Launch detached with redirected log files and return {pid, log_path} immediately",
+                    },
                 },
                 "required": ["machine", "command"],
             },
@@ -314,22 +476,57 @@ def build_fleet_tool_definitions() -> list[dict[str, Any]]:
             },
         },
         {
+            "name": "browser_prepare",
+            "description": (
+                "Launch an isolated CDP-enabled Chromium window (no profile picker), bind its active tab, "
+                "optionally navigate to `url`, and return `{pid, window_id, target_id, tab_id}` plus an initial "
+                "`semantic_v2` page snapshot in one call. Use this when reading or interacting with web pages. "
+                "Note: isolated browser windows close when the task ends — use `launch_app(urls=[url])` when "
+                "you want a page left open on screen for the user."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "machine": {"type": "string"},
+                    "url": {"type": "string", "description": "Optional URL to navigate to immediately"},
+                    "profile_name": {
+                        "type": "string",
+                        "description": "Optional named isolated profile (omit for fresh isolated_new profile)",
+                    },
+                },
+                "required": ["machine"],
+            },
+        },
+        {
             "name": "browser_state",
-            "description": "Read structured semantic DOM state (refs like p2:0) of a bound Chromium tab over CDP.",
+            "description": (
+                "Read structured `semantic_v2` DOM state (outline + action refs) of a Chromium tab over CDP. "
+                "After `browser_prepare`, you can omit `target_id`/`tab_id` to use the active bound tab, "
+                "or pass `pid` + `window_id` to auto-bind and snapshot. Use `query`, `scope_ref`, or `continuation` "
+                "to filter or paginate large pages."
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "machine": {"type": "string"},
                     "target_id": {"type": "string"},
                     "tab_id": {"type": "string"},
+                    "pid": {"type": "integer"},
+                    "window_id": {"type": "string"},
+                    "query": {"type": "string", "description": "Optional text filter for semantic_v2 snapshot"},
+                    "scope_ref": {"type": "string", "description": "Optional subtree ref to inspect"},
+                    "continuation": {"type": "string", "description": "Pagination token from prior snapshot"},
                     "include_screenshot": {"type": "boolean", "default": False},
                 },
-                "required": ["machine", "target_id", "tab_id"],
+                "required": ["machine"],
             },
         },
         {
             "name": "browser_act",
-            "description": "Perform a typed CDP browser action (navigate, click, type) on a Chromium tab.",
+            "description": (
+                "Perform a typed CDP browser action (navigate, click, type) on a bound Chromium tab. "
+                "You may omit `target_id`/`tab_id` after `browser_prepare` to act on the active bound tab."
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -341,8 +538,18 @@ def build_fleet_tool_definitions() -> list[dict[str, Any]]:
                     "ref": {"type": "string"},
                     "text": {"type": "string"},
                     "replace": {"type": "boolean", "default": True},
+                    "input_route": {
+                        "type": "string",
+                        "enum": ["trusted", "dom_event"],
+                        "description": "Click route ('dom_event' avoids window activation on Linux background clicks)",
+                    },
+                    "delivery_mode": {
+                        "type": "string",
+                        "enum": ["background", "foreground"],
+                        "default": "background",
+                    },
                 },
-                "required": ["machine", "action", "target_id", "tab_id"],
+                "required": ["machine", "action"],
             },
         },
     ]
@@ -378,23 +585,38 @@ class FleetToolExecutor:
         self._approvals = approvals
         self._audit = audit
         self._questions = questions
+        # Session-scoped browser bindings: (machine_id, session_id, pid, window_id) -> (target_id, tab_id)
+        self._browser_bindings: dict[tuple[str, str, int, str], tuple[str, str]] = {}
+        # Active browser binding per (machine_id, session_id)
+        self._active_browser: dict[tuple[str, str], dict[str, Any]] = {}
+        # Windows known to require foreground delivery for type_text / press_key:
+        # (machine_id, pid, window_id, tool)
+        self._fg_key_windows: set[tuple[str, int, str, str]] = set()
 
-    async def execute(
+    def clear_session(self, session_id: str) -> None:
+        """Drop session-scoped browser bindings after a task/session ends."""
+        if not session_id:
+            return
+        for key in [k for k in self._browser_bindings if k[1] == session_id]:
+            self._browser_bindings.pop(key, None)
+        for key in [k for k in self._active_browser if k[1] == session_id]:
+            self._active_browser.pop(key, None)
+
+    async def _evaluate_and_approve(
         self,
         *,
         tool: str,
         arguments: dict[str, Any],
         caller: str,
-        task_id: str | None = None,
-        session_id: str | None = None,
-        allow_screenshots: bool = False,
-        auto_approve: bool = False,
-    ) -> ToolOutcome:
-        started = time.perf_counter()
-        machine_id = arguments.get("machine")
-        machine = self._registry.get_config(str(machine_id)) if machine_id else None
+        machine,
+        task_id: str | None,
+        auto_approve: bool,
+    ) -> tuple[str | None, ToolOutcome | None]:
+        """Run PolicyEngine + ApprovalBroker outside any machine lease.
 
-        # 1. Policy check
+        Returns `(effective_decision, None)` on allow/approve, or `(None, denial_outcome)`.
+        """
+        machine_id = arguments.get("machine")
         decision = self._policy.evaluate(
             caller=caller,
             machine=machine,
@@ -415,9 +637,12 @@ class FleetToolExecutor:
                     details={"arguments": _redact_args(arguments)},
                 )
             )
-            return ToolOutcome(ok=False, text=f"POLICY DENIED: {decision.reason}", error=decision.reason)
+            return None, ToolOutcome(
+                ok=False,
+                text=f"POLICY DENIED: {decision.reason}",
+                error=decision.reason,
+            )
 
-        # 2. Human-in-the-loop approval gate
         effective_decision = decision.action.value
         if decision.action == PolicyAction.REQUIRE_APPROVAL:
             assert machine is not None
@@ -449,8 +674,90 @@ class FleetToolExecutor:
                             summary=msg,
                         )
                     )
-                    return ToolOutcome(ok=False, text=msg, error=msg)
+                    return None, ToolOutcome(ok=False, text=msg, error=msg)
                 effective_decision = approval_status.value
+
+        return effective_decision, None
+
+    async def execute(
+        self,
+        *,
+        tool: str,
+        arguments: dict[str, Any],
+        caller: str,
+        task_id: str | None = None,
+        session_id: str | None = None,
+        allow_screenshots: bool = False,
+        auto_approve: bool = False,
+    ) -> ToolOutcome:
+        started = time.perf_counter()
+        eff_args = dict(arguments)
+        machine_id = eff_args.get("machine")
+        machine = self._registry.get_config(str(machine_id)) if machine_id else None
+
+        # Normalize noisy window_id values up front (before cache lookup & dispatch)
+        if "window_id" in eff_args and eff_args["window_id"] is not None:
+            eff_args["window_id"] = _normalize_window_id(eff_args["window_id"])
+
+        # Fast-refuse double-wrapped Windows PowerShell commands before policy/dispatch (0ms hint)
+        if (
+            tool == "run_shell"
+            and machine is not None
+            and machine.os == "windows"
+            and isinstance(eff_args.get("command"), str)
+            and _DOUBLE_WRAPPED_PS_RE.search(eff_args["command"])
+        ):
+            hint = (
+                "Refused before execution: On Windows, `run_shell` ALREADY executes directly inside "
+                "PowerShell (UTF-8, -EncodedCommand). Do NOT wrap your script in "
+                "`powershell -Command \"...\"` because outer double quotes strip `$variables`. "
+                "Re-run `run_shell` with the raw PowerShell script directly in `command`."
+            )
+            self._audit.record(
+                AuditEntry(
+                    event="tool_executed",
+                    caller=caller,
+                    task_id=task_id,
+                    machine_id=machine.id,
+                    tool=tool,
+                    decision="fast_refuse_hint",
+                    ok=False,
+                    effect="refused",
+                    duration_ms=round((time.perf_counter() - started) * 1000, 1),
+                    summary=hint[:200],
+                    details={"arguments": _redact_args(eff_args)},
+                )
+            )
+            return ToolOutcome(ok=False, text=hint, effect="refused", verified=False, error=hint)
+
+        # If this exact (machine, pid, window_id, tool) previously required foreground keys,
+        # promote BEFORE PolicyEngine so policy + approval evaluate delivery_mode="foreground".
+        if (
+            machine is not None
+            and tool in ("type_text", "press_key")
+            and "delivery_mode" not in eff_args
+            and eff_args.get("pid") is not None
+            and eff_args.get("window_id")
+        ):
+            try:
+                cache_key = (machine.id, int(eff_args["pid"]), str(eff_args["window_id"]), tool)
+                if cache_key in self._fg_key_windows and machine.policy.allow_foreground:
+                    eff_args["delivery_mode"] = "foreground"
+            except (TypeError, ValueError):
+                pass
+
+        # 1 & 2. Policy check + Human-in-the-loop approval gate (OUTSIDE any machine lease)
+        effective_decision, denied_outcome = await self._evaluate_and_approve(
+            tool=tool,
+            arguments=eff_args,
+            caller=caller,
+            machine=machine,
+            task_id=task_id,
+            auto_approve=auto_approve,
+        )
+        if denied_outcome is not None:
+            return denied_outcome
+        assert effective_decision is not None
 
         # 3. Fleet discovery / local wait / ask_user (no machine lock needed)
         if tool == "ask_user":
@@ -460,17 +767,17 @@ class FleetToolExecutor:
                     text="Interactive user questions are unavailable in this runtime; proceed with best judgment.",
                     error="question_broker_unavailable",
                 )
-            question_txt = str(arguments.get("question") or "").strip()
+            question_txt = str(eff_args.get("question") or "").strip()
             if not question_txt:
                 return ToolOutcome(ok=False, text="ask_user requires a non-empty 'question'", error="missing_question")
-            raw_opts = arguments.get("options")
+            raw_opts = eff_args.get("options")
             opts = [str(o) for o in raw_opts if str(o).strip()][:6] if isinstance(raw_opts, list) else []
             q_status, answer = await self._questions.ask(
                 task_id=task_id,
                 caller=caller,
                 machine_id=str(machine_id) if machine_id else None,
                 question=question_txt,
-                context=str(arguments.get("context") or ""),
+                context=str(eff_args.get("context") or ""),
                 options=opts,
             )
             self._audit.record(
@@ -499,8 +806,8 @@ class FleetToolExecutor:
             )
 
         if tool == "wait":
-            secs = max(1, min(60, int(arguments.get("seconds", 10))))
-            reason = str(arguments.get("reason") or "waiting for background work")
+            secs = max(1, min(60, int(eff_args.get("seconds", 10))))
+            reason = str(eff_args.get("reason") or "waiting for background work")
             await asyncio.sleep(secs)
             return ToolOutcome(
                 ok=True,
@@ -533,6 +840,7 @@ class FleetToolExecutor:
 
         assert machine is not None
         owner_label = task_id or f"caller:{caller}"
+        eff_session = session_id or task_id or f"caller:{caller}"
 
         # 4. Dispatch under per-machine lease
         async with self._registry.acquire(machine.id, owner_label) as adapter:
@@ -540,8 +848,8 @@ class FleetToolExecutor:
                 outcome = await self._dispatch(
                     adapter=adapter,
                     tool=tool,
-                    arguments=arguments,
-                    session_id=session_id or task_id,
+                    arguments=eff_args,
+                    session_id=eff_session,
                     allow_screenshots=allow_screenshots,
                 )
             except (KeyError, ValueError, TypeError) as exc:
@@ -551,6 +859,60 @@ class FleetToolExecutor:
                     error=str(exc),
                 )
 
+            # Enrich stale window_id / foreground_unavailable errors with fresh live windows
+            if _is_stale_window_or_fg_lock(outcome) and tool != "list_windows":
+                try:
+                    live_wins = await adapter.call_driver_tool("list_windows", {}, session_id=eff_session)
+                    if live_wins.ok and live_wins.text:
+                        summary_wins = _truncate_window_list(live_wins.text)
+                        enriched = f"{outcome.text}\n\n[Live windows refreshed automatically]:\n{summary_wins}"
+                        outcome = outcome.model_copy(update={"text": enriched})
+                except Exception:
+                    pass
+
+        # 4b. Policy-safe background -> foreground auto-retry OUTSIDE the machine lease
+        # Only for type_text / press_key when driver refuses with background_unavailable -> foreground
+        if (
+            tool in ("type_text", "press_key")
+            and str(eff_args.get("delivery_mode") or "background").lower() == "background"
+            and _needs_foreground_escalation(outcome)
+        ):
+            fg_args = {**eff_args, "delivery_mode": "foreground"}
+            fg_decision, fg_denied = await self._evaluate_and_approve(
+                tool=tool,
+                arguments=fg_args,
+                caller=caller,
+                machine=machine,
+                task_id=task_id,
+                auto_approve=auto_approve,
+            )
+            if fg_denied is None and fg_decision is not None:
+                async with self._registry.acquire(machine.id, owner_label) as adapter:
+                    try:
+                        retry_outcome = await self._dispatch(
+                            adapter=adapter,
+                            tool=tool,
+                            arguments=fg_args,
+                            session_id=eff_session,
+                            allow_screenshots=allow_screenshots,
+                        )
+                    except (KeyError, ValueError, TypeError) as exc:
+                        retry_outcome = ToolOutcome(
+                            ok=False,
+                            text=f"Invalid arguments for tool '{tool}': {exc}",
+                            error=str(exc),
+                        )
+                eff_args = fg_args
+                effective_decision = f"{fg_decision}(auto_fg_retry)"
+                outcome = retry_outcome
+                if outcome.ok and eff_args.get("pid") is not None and eff_args.get("window_id"):
+                    try:
+                        self._fg_key_windows.add(
+                            (machine.id, int(eff_args["pid"]), str(eff_args["window_id"]), tool)
+                        )
+                    except (TypeError, ValueError):
+                        pass
+
         # 5. Cache latest visual frame for Web UI (especially helpful for Tier 2 scoped live feed!)
         if outcome.screenshot_b64:
             await self._registry.update_frame(
@@ -559,7 +921,7 @@ class FleetToolExecutor:
                     image_b64=outcome.screenshot_b64,
                     mime=outcome.screenshot_mime,
                     source=tool,
-                    window_title=str(arguments.get("window_id") or ""),
+                    window_title=str(eff_args.get("window_id") or ""),
                 )
             )
             if not allow_screenshots:
@@ -579,10 +941,60 @@ class FleetToolExecutor:
                 effect=outcome.effect,
                 duration_ms=duration_ms,
                 summary=(outcome.error or outcome.text[:200]),
-                details={"arguments": _redact_args(arguments)},
+                details={"arguments": _redact_args(eff_args)},
             )
         )
         return outcome
+
+    def _cache_browser_binding(
+        self,
+        *,
+        machine_id: str,
+        session_id: str,
+        pid: int | None,
+        window_id: str | None,
+        target_id: str,
+        tab_id: str,
+    ) -> None:
+        if pid is not None and window_id:
+            self._browser_bindings[(machine_id, session_id, pid, str(window_id))] = (target_id, tab_id)
+        self._active_browser[(machine_id, session_id)] = {
+            "pid": pid,
+            "window_id": str(window_id) if window_id else None,
+            "target_id": target_id,
+            "tab_id": tab_id,
+        }
+
+    async def _bind_browser_window(
+        self,
+        *,
+        adapter,
+        session_id: str,
+        pid: int,
+        window_id: str,
+    ) -> tuple[str | None, str | None, ToolOutcome]:
+        """Run cua-driver bind-only get_browser_state(pid, window_id) without include_screenshot."""
+        bind_out = await adapter.call_driver_tool(
+            "get_browser_state",
+            {
+                "pid": int(pid),
+                "window_id": _window_id_to_int(window_id),
+            },
+            session_id=session_id,
+        )
+        if not bind_out.ok:
+            return None, None, bind_out
+        target_id, tab_id, _ = _extract_binding(bind_out)
+        if target_id and tab_id:
+            self._cache_browser_binding(
+                machine_id=adapter.config.id,
+                session_id=session_id,
+                pid=int(pid),
+                window_id=str(window_id),
+                target_id=target_id,
+                tab_id=tab_id,
+            )
+        return target_id, tab_id, bind_out
 
     async def _dispatch(
         self,
@@ -590,14 +1002,17 @@ class FleetToolExecutor:
         adapter,
         tool: str,
         arguments: dict[str, Any],
-        session_id: str | None,
+        session_id: str,
         allow_screenshots: bool,
     ) -> ToolOutcome:
         if tool == "run_shell":
-            res = await adapter.run_shell(
-                str(arguments["command"]),
-                timeout_secs=int(arguments.get("timeout_secs", 60)),
-            )
+            if bool(arguments.get("background", False)):
+                res = await adapter.run_shell_background(str(arguments["command"]))
+            else:
+                res = await adapter.run_shell(
+                    str(arguments["command"]),
+                    timeout_secs=int(arguments.get("timeout_secs", 60)),
+                )
             payload = {
                 "ok": res.ok,
                 "returncode": res.returncode,
@@ -700,10 +1115,18 @@ class FleetToolExecutor:
             if not driver_args:
                 return ToolOutcome(
                     ok=False,
-                    text="launch_app requires 'app' (or 'name' / 'path' / 'bundle_id' / 'aumid')",
+                    text="launch_app requires 'app' (or 'name' / 'path' / 'bundle_id' / 'aumid' / 'urls')",
                     error="missing_app_argument",
                 )
-            return await adapter.call_driver_tool("launch_app", driver_args, session_id=session_id)
+            out = await adapter.call_driver_tool("launch_app", driver_args, session_id=session_id)
+            if not out.ok and adapter.config.os == "windows" and "not found" in (out.text or "").lower():
+                hint = (
+                    "\n[Windows launch_app hint: use executable names like 'wt.exe' (Windows Terminal), "
+                    "'pwsh.exe', 'chrome.exe', 'msedge.exe', 'calc.exe', 'notepad.exe', or run "
+                    "`Get-StartApps` via run_shell to find an AppUserModelID (`aumid`).]"
+                )
+                out = out.model_copy(update={"text": f"{out.text}{hint}"})
+            return out
 
         if tool == "get_window_state":
             # Always capture screenshot on Tier 2 so the Web UI live preview updates even in text-only LLM mode
@@ -768,30 +1191,218 @@ class FleetToolExecutor:
                 session_id=session_id,
             )
 
-        if tool == "browser_state":
-            return await adapter.call_driver_tool(
+        if tool == "browser_prepare":
+            profile_name = str(arguments.get("profile_name") or "").strip()
+            profile_obj: dict[str, Any] = (
+                {"mode": "isolated_named", "name": profile_name}
+                if profile_name
+                else {"mode": "isolated_new"}
+            )
+            prep_out = await adapter.call_driver_tool(
+                "browser_prepare",
+                {"allow_launch": True, "profile": profile_obj},
+                session_id=session_id,
+            )
+            if not prep_out.ok:
+                return prep_out
+
+            sc = extract_structured_content(prep_out)
+            prepared_pid = sc.get("prepared_pid")
+            if prepared_pid is None:
+                pm = re.search(r"prepared_pid[=:\s]+(\d+)|pid[=:\s]+(\d+)", prep_out.text or "", re.IGNORECASE)
+                if pm:
+                    prepared_pid = int(pm.group(1) or pm.group(2))
+            if prepared_pid is None:
+                return ToolOutcome(
+                    ok=False,
+                    text=f"browser_prepare succeeded but did not report prepared_pid: {prep_out.text}",
+                    error="missing_prepared_pid",
+                    raw=prep_out.raw,
+                )
+            prepared_pid = int(prepared_pid)
+
+            # Step 2: Poll list_windows(pid) until cold-launched Chromium window materializes (up to 5s)
+            window_id: str | None = None
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                win_out = await adapter.call_driver_tool(
+                    "list_windows", {"pid": prepared_pid}, session_id=session_id
+                )
+                if win_out.ok:
+                    window_id = _find_window_for_pid(win_out, prepared_pid)
+                    if window_id:
+                        break
+                await asyncio.sleep(0.25)
+
+            if not window_id:
+                return ToolOutcome(
+                    ok=False,
+                    text=(
+                        f"Isolated browser launched (pid={prepared_pid}) but no window appeared within 5s. "
+                        f"Call `list_windows` and then `browser_state(pid={prepared_pid}, window_id=...)`."
+                    ),
+                    error="browser_window_timeout",
+                    raw=prep_out.raw,
+                )
+
+            # Step 3: Bind window -> extract (target_id, tab_id)
+            target_id, tab_id, bind_out = await self._bind_browser_window(
+                adapter=adapter,
+                session_id=session_id,
+                pid=prepared_pid,
+                window_id=window_id,
+            )
+            if not target_id or not tab_id:
+                return bind_out if not bind_out.ok else ToolOutcome(
+                    ok=False,
+                    text=f"Could not extract target_id/tab_id after binding browser pid={prepared_pid}: {bind_out.text}",
+                    error="browser_bind_incomplete",
+                    raw=bind_out.raw,
+                )
+
+            # Step 4: Optional navigate + initial semantic_v2 snapshot
+            url = str(arguments.get("url") or "").strip()
+            if url:
+                nav_out = await adapter.call_driver_tool(
+                    "browser_navigate",
+                    {"target_id": target_id, "tab_id": tab_id, "url": url},
+                    session_id=session_id,
+                )
+                if not nav_out.ok:
+                    return nav_out
+                await asyncio.sleep(0.4)
+
+            snap_out = await adapter.call_driver_tool(
                 "get_browser_state",
                 {
-                    "target_id": str(arguments["target_id"]),
-                    "tab_id": str(arguments["tab_id"]),
+                    "target_id": target_id,
+                    "tab_id": tab_id,
                     "snapshot_format": "semantic_v2",
-                    "include_screenshot": bool(arguments.get("include_screenshot", False)) and allow_screenshots,
+                    "include_screenshot": False,
                 },
                 session_id=session_id,
             )
+            header = json.dumps(
+                {
+                    "pid": prepared_pid,
+                    "window_id": window_id,
+                    "target_id": target_id,
+                    "tab_id": tab_id,
+                    "url": url or None,
+                    "lifecycle": "isolated_browser_closes_when_task_ends",
+                }
+            )
+            combined = f"[browser_prepare ready] {header}\n\n{snap_out.text}" if snap_out.ok else (
+                f"[browser_prepare bound] {header}\n(initial snapshot note: {snap_out.text})"
+            )
+            return ToolOutcome(
+                ok=True,
+                text=combined,
+                effect="confirmed",
+                verified=True,
+                raw={"binding": json.loads(header), "snapshot": snap_out.raw},
+            )
+
+        if tool == "browser_state":
+            machine_id = adapter.config.id
+            target_id = str(arguments.get("target_id") or "").strip()
+            tab_id = str(arguments.get("tab_id") or "").strip()
+
+            if not (target_id and tab_id):
+                pid_raw = arguments.get("pid")
+                wid_raw = str(arguments.get("window_id") or "").strip()
+                if pid_raw is not None and wid_raw:
+                    pid_int = int(pid_raw)
+                    cached = self._browser_bindings.get((machine_id, session_id, pid_int, wid_raw))
+                    if cached:
+                        target_id, tab_id = cached
+                    else:
+                        bound_t, bound_tab, bind_out = await self._bind_browser_window(
+                            adapter=adapter,
+                            session_id=session_id,
+                            pid=pid_int,
+                            window_id=wid_raw,
+                        )
+                        if not bound_t or not bound_tab:
+                            return bind_out
+                        target_id, tab_id = bound_t, bound_tab
+                else:
+                    active = self._active_browser.get((machine_id, session_id))
+                    if active:
+                        target_id = target_id or str(active["target_id"])
+                        tab_id = tab_id or str(active["tab_id"])
+
+            if not (target_id and tab_id):
+                return ToolOutcome(
+                    ok=False,
+                    text=(
+                        "No live browser binding in this session. Call `browser_prepare(machine, url=...)` "
+                        "first (or pass `pid` + `window_id` of an already-prepared browser window)."
+                    ),
+                    effect="refused",
+                    error="no_browser_binding",
+                )
+
+            snap_args: dict[str, Any] = {
+                "target_id": target_id,
+                "tab_id": tab_id,
+                "snapshot_format": "semantic_v2",
+                "include_screenshot": bool(arguments.get("include_screenshot", False)) and allow_screenshots,
+            }
+            for opt_k in ("query", "scope_ref", "continuation"):
+                if arguments.get(opt_k):
+                    snap_args[opt_k] = str(arguments[opt_k])
+            return await adapter.call_driver_tool("get_browser_state", snap_args, session_id=session_id)
 
         if tool == "browser_act":
+            machine_id = adapter.config.id
             action = str(arguments["action"])
+            target_id = str(arguments.get("target_id") or "").strip()
+            tab_id = str(arguments.get("tab_id") or "").strip()
+            if not (target_id and tab_id):
+                active = self._active_browser.get((machine_id, session_id))
+                if active:
+                    target_id = target_id or str(active["target_id"])
+                    tab_id = tab_id or str(active["tab_id"])
+            if not (target_id and tab_id):
+                return ToolOutcome(
+                    ok=False,
+                    text=(
+                        "No live browser binding in this session. Call `browser_prepare(machine, url=...)` "
+                        "before `browser_act`."
+                    ),
+                    effect="refused",
+                    error="no_browser_binding",
+                )
+
             base_args: dict[str, Any] = {
-                "target_id": str(arguments["target_id"]),
-                "tab_id": str(arguments["tab_id"]),
+                "target_id": target_id,
+                "tab_id": tab_id,
             }
             if action == "navigate":
                 base_args["url"] = str(arguments.get("url", ""))
                 return await adapter.call_driver_tool("browser_navigate", base_args, session_id=session_id)
             if action == "click":
                 base_args["ref"] = str(arguments.get("ref", ""))
-                return await adapter.call_driver_tool("browser_click", base_args, session_id=session_id)
+                delivery = str(arguments.get("delivery_mode") or "background").lower()
+                explicit_route = arguments.get("input_route")
+                if explicit_route:
+                    base_args["input_route"] = str(explicit_route)
+                elif adapter.config.os == "linux" and delivery == "background":
+                    # Linux Chromium CDP trusted input activates window and unconditionally refuses in background
+                    base_args["input_route"] = "dom_event"
+                if delivery != "background":
+                    base_args["delivery_mode"] = delivery
+                out = await adapter.call_driver_tool("browser_click", base_args, session_id=session_id)
+                if (
+                    not out.ok
+                    and not explicit_route
+                    and base_args.get("input_route") != "dom_event"
+                    and "browser_input_trust_unavailable" in (out.text or "").lower()
+                ):
+                    base_args["input_route"] = "dom_event"
+                    out = await adapter.call_driver_tool("browser_click", base_args, session_id=session_id)
+                return out
             if action == "type":
                 base_args["ref"] = str(arguments.get("ref", ""))
                 base_args["text"] = str(arguments.get("text", ""))

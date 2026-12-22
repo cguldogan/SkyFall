@@ -1,11 +1,12 @@
 """Streamable-HTTP Fleet MCP server for on-device agents (Mac, Windows, Linux).
 
 Exposes:
-- `delegate_computer_task`: delegates a goal to GLM-5.3 on DGX Spark to drive a target machine.
+- `delegate_computer_task`: delegates a goal to the configured LLM orchestrator to drive a target machine.
 - `get_task_status` / `cancel_task`: monitor or abort delegated runs.
-- The 14 direct policy-gated fleet tools (`list_machines`, `list_windows`, `get_window_state`,
+- Direct policy-gated fleet tools (`list_machines`, `list_windows`, `get_window_state`,
   `click`, `type_text`, `press_key`, `scroll`, `invoke_menu`, `launch_app`, `run_shell`,
-  `read_file`, `write_file`, `browser_state`, `browser_act`).
+  `read_file`, `write_file`, `discover_agents`, `ask_user`, `wait`,
+  `browser_prepare`, `browser_state`, `browser_act`).
 
 Every call flows through the same PolicyEngine, ApprovalBroker, Web UI live stream, and AuditLog.
 """
@@ -14,7 +15,7 @@ from __future__ import annotations
 
 import hmac
 import json
-import uuid
+import re
 from typing import Any
 
 from fastapi import APIRouter, Request, Response
@@ -152,7 +153,10 @@ def build_mcp_router(
         if req_id is None:
             return Response(status_code=202)
 
-        session_id = request.headers.get("mcp-session-id") or f"mcp_{uuid.uuid4().hex[:10]}"
+        # Deterministic fallback session per caller so stateless MCP clients keep
+        # session-scoped browser bindings across consecutive direct tool calls.
+        safe_caller = re.sub(r"[^a-zA-Z0-9._:-]+", "_", caller_id)[:40] or "caller"
+        session_id = request.headers.get("mcp-session-id") or f"mcp_{safe_caller}"
 
         if method == "initialize":
             return _rpc_result(

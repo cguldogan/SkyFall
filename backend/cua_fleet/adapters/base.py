@@ -82,6 +82,25 @@ def parse_mcp_tool_result(result: dict[str, Any]) -> ToolOutcome:
     )
 
 
+def extract_structured_content(outcome: ToolOutcome) -> dict[str, Any]:
+    """Return structured JSON payload from MCP structuredContent or JSON text."""
+    if isinstance(outcome.raw, dict):
+        sc = outcome.raw.get("structuredContent")
+        if isinstance(sc, dict):
+            return sc
+        if outcome.raw and "content" not in outcome.raw and "structuredContent" not in outcome.raw:
+            return outcome.raw
+    text = (outcome.text or "").strip()
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+    return {}
+
+
 class NodeAdapter(ABC):
     def __init__(self, config: MachineConfig) -> None:
         self.config = config
@@ -106,6 +125,11 @@ class NodeAdapter(ABC):
     async def run_shell(self, command: str, timeout_secs: int = 60) -> ShellResult:
         raise TierViolationError(
             f"Machine '{self.config.id}' (tier {self.config.tier}) does not permit shell execution"
+        )
+
+    async def run_shell_background(self, command: str) -> ShellResult:
+        raise TierViolationError(
+            f"Machine '{self.config.id}' (tier {self.config.tier}) does not permit background shell execution"
         )
 
     async def read_file(self, path: str) -> str:

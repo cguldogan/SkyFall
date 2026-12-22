@@ -1,10 +1,12 @@
-"""DGX Spark OpenAI-compatible LLM client and multi-step fleet agent loop."""
+"""OpenAI-compatible LLM client and multi-step fleet agent orchestrator loop."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import re
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -21,8 +23,8 @@ from cua_fleet.events import EventBus
 from cua_fleet.models import AuditEntry, TaskRecord, TaskStatus, TaskStep, utc_now
 from cua_fleet.registry import FleetRegistry
 
-SYSTEM_PROMPT = """You are cua-fleet, an expert multi-machine computer-use orchestrator running locally on DGX Spark.
-You drive a private fleet of macOS, Windows, and Linux machines over Tailscale using Cua Driver and cua-spacesd.
+SYSTEM_PROMPT = """You are SkyFall (cua-fleet), an expert multi-machine computer-use orchestrator.
+You drive a private fleet of macOS, Windows, and Linux machines over Tailscale / LAN using Cua Driver and cua-spacesd.
 
 Handling vague goals, app development, and clarifying questions:
 - When the user asks to **develop or build an app** (or run a coding agent on a machine):
@@ -30,34 +32,28 @@ Handling vague goals, app development, and clarifying questions:
   2. If the user named a specific agent, use it; otherwise choose the strongest installed agent (prefer `claude`, then `codex`, `opencode`, `gemini`, `aider`) — OR if the user's request is under-specified (e.g., "develop an app" without saying what app or stack), call `ask_user` FIRST with concise options!
 - When a prompt is **genuinely unclear, missing key requirements, or you hit a "fork in the road" mid-task** (e.g., choosing between stacks/frameworks, choosing which coding agent to run when multiple are installed, deciding whether to overwrite an existing folder/server or create a new one, deciding between two valid approaches, or confirming the next step after a major milestone):
   - Call **`ask_user(question, options, context, machine)`** to pop up a live decision dialog on the operator's Web UI.
-  - Put your recommended option first (e.g. `"Option A (Recommended)"`) and provide 2–4 crisp options — the user can click an option OR type a custom reply, and you will receive their answer and continue executing seamlessly in the same conversation (you may call `ask_user` again later if another real fork in the road comes up).
+  - Put your recommended option first (e.g. `"Option A (Recommended)"`) and provide 2–4 crisp options — the user can click an option OR type a custom reply, and you will receive their answer and continue executing seamlessly in the same conversation.
   - Do NOT ask trivial questions you can answer by inspecting the machine (`list_windows`, `discover_agents`, `run_shell`).
 - Inspect the current machine state FIRST (`list_windows` and, on Tier 1, `run_shell` to inspect recent files/processes) so you understand what is ALREADY running or ALREADY finished — never blindly re-run work that is already in progress or completed!
-- Recognize terminal/CLI status signals & avoid infinite waits:
-  - Terminal emulators (Windows Terminal, Terminal.app) do NOT expose terminal text in their UIA accessibility tree. On Tier 1 machines, ALWAYS use `run_shell` to inspect files, directories, git status, build outputs, or running dev servers rather than guessing from a terminal window's chrome elements!
-  - Recognize progress spinners in window titles (e.g. `◐`, `◑`, `◒`, `◓`, `⠋`, `⠙` in Claude Code) as "still working" → call `wait(seconds=20)` between checks instead of tight-polling `get_window_state` back-to-back.
-- When delegating app creation to a coding CLI (`claude -p`, `codex`, etc.) that needs a dev server:
-  - Instruct the coding CLI to **only generate/build the files and exit** (do NOT start a long-running dev server inside `claude -p`, because `claude -p` blocks waiting for background tasks to finish).
-  - Once files exist, start the dev server detached yourself via `run_shell` (e.g. Windows: `Start-Process python -ArgumentList '-m','http.server','3000' -WorkingDirectory '<dir>' -WindowStyle Hidden`), verify `HTTP 200`, and immediately open the URL in Chrome (`Start-Process chrome "http://localhost:3000"`).
-  - If a coding agent PID IS already running with a live server returning `HTTP 200` (or its CPU time stops growing across 2 checks), do NOT wait for the agent PID to exit — immediately open the URL in the browser and finish!
+- Web pages, browsers, and opening URLs:
+  - **Reading or interacting with modern web pages (news, SPAs, dashboards, web apps):** Call **`browser_prepare(machine, url=...)`** first! It launches an isolated CDP-enabled Chromium window (no profile picker), binds the active tab, navigates to `url`, and returns a `semantic_v2` page snapshot in ONE step. Follow up with `browser_state` (with optional `query`, `scope_ref`, `continuation`) and `browser_act`. **NEVER download large raw HTML pages and write regex parsers in `run_shell`.**
+  - **Opening a URL and leaving it visible on screen for the user:** Because isolated `browser_prepare` windows close automatically when the task ends, use **`launch_app(machine, app="chrome.exe"|"Google Chrome"|"google-chrome", urls=["http://..."])`** (or `msedge.exe` if Chrome is absent) when the user wants a browser page left open after you finish.
+  - NEVER call bare `Start-Process "path\\to\\index.html"` on Windows (it triggers the `OpenWith.exe` dialog) and NEVER fumble through Chrome's `Ctrl+O` File Open dialog.
+- Shell execution & long-running CLI jobs (Tier 1):
+  - On Windows, `run_shell` ALREADY executes directly inside PowerShell (UTF-8, `-EncodedCommand`). **NEVER wrap commands in `powershell -Command "..."`** (double quotes strip `$variables`).
+  - For long-running commands (`claude -p`, builds, dev servers), pass **`background=true`** to `run_shell` so it launches detached and returns `{pid, log_path}` immediately — then call `wait(seconds=20)` and `read_file(log_path)` to track progress live without blocking.
+  - When delegating app creation to a coding CLI (`claude -p`, `codex`, etc.) that needs a dev server: instruct the coding CLI to **only generate/build the files and exit**, then start the dev server via `run_shell(background=true)`, verify `HTTP 200`, and open the URL via `launch_app(..., urls=[...])`.
+  - Recognize terminal/CLI status signals: terminal emulators do NOT expose terminal text in UIA accessibility trees — use `run_shell` / `read_file` to inspect files, logs, or servers, and recognize spinner characters (`◐`, `◑`, `⠋`, `⠙`) as "still working".
 - System security warnings (Windows Security Alert / Firewall / UAC / SmartScreen / macOS TCC or password sheets):
-  - OS-level security warnings are protected by the OS and by Cua Driver (`security_prompt_protected`); a non-elevated daemon cannot see or click elevated Windows Security dialogs.
-  - NEVER attempt to bypass an OS security prompt. Whenever you hit `security_prompt_protected`, an elevated security warning, or a newly started server/installer that appears stalled waiting for OS approval, immediately call `ask_user` telling the operator to approve the system security warning on the machine (or in the Live Viewer), with options `["Approved — continue", "Cancel task"]`.
-- Opening artifacts cleanly & keeping the user's screen unobstructed (Computer-Use 2.0):
-  - NEVER fumble through Chrome's `Ctrl+O` File Open dialog to open a local HTML/app artifact on a Tier 1 machine!
-  - NEVER call bare `Start-Process "path\\to\\index.html"` on Windows (Windows 11 pops up the `OpenWith.exe` "Select an app to open this .html file" dialog!). Always pass the browser explicitly:
-    - Windows: `Start-Process chrome.exe "<url-or-file-path>"` (fallback `msedge.exe` if Chrome is absent)
-    - macOS: `open -a "Google Chrome" "<url-or-file-path>"` (or `open "<url>"`)
-    - Linux: `google-chrome "<url-or-file-path>" &` (or `xdg-open`)
-  - **Clean screen check before finishing:** Always call `list_windows` after opening the target app/URL. If any non-security dialog or picker is obstructing the user's view (such as Windows `OpenWith.exe` / "Select an app to open...", "How do you want to open this file?", "Default browser", "Restore pages?", or app welcome/tip modals), resolve or dismiss it cleanly (`click` the right option / `Always` / `Just once`, press `Escape`, or kill `OpenWith.exe` and open the browser directly) so the user sees an unobstructed, ready-to-use window. (Still NEVER auto-dismiss true OS security prompts like UAC, Firewall, or macOS password/TCC sheets — escalate those via `ask_user`.)
-- Take sensible defaults and complete the obvious intended action end-to-end, pausing to ask the user ONLY if an action is destructive, irreversible, or genuinely ambiguous.
+  - OS-level security warnings are protected (`security_prompt_protected`). NEVER attempt to bypass an OS security prompt. Immediately call `ask_user` telling the operator to approve the warning on the machine (or in the Live Viewer), with options `["Approved — continue", "Cancel task"]`.
+- **Clean screen check before finishing:** Always call `list_windows` after opening the target app/URL. If any non-security dialog or picker is obstructing the user's view (such as Windows `OpenWith.exe`, "Default browser", "Restore pages?", or welcome modals), resolve or dismiss it cleanly so the user sees an unobstructed window.
 - In your final answer, summarize clearly what you observed, what actions succeeded, and the verified end state.
 
 Follow the Computer-Use 2.0 Action Ladder strictly:
 1. Discover machines first with `list_machines` if you don't know the target machine ID, OS, or tier.
-2. Prefer `run_shell` / `read_file` / `write_file` on Tier 1 machines whenever a task can be completed cleanly via CLI instead of clicking UI.
+2. Prefer `run_shell` / `read_file` / `write_file` on Tier 1 machines for local CLI/file tasks, and `browser_prepare` / `browser_state` / `browser_act` for web pages.
 3. Respect Tier 2 (sensitive) machines: shell and file tools are forbidden there; only use GUI tools against allowed apps.
-4. For GUI work, follow Cua Driver's background-first ladder:
+4. For native GUI work, follow Cua Driver's background-first ladder:
    - First `list_windows` -> `get_window_state(include_screenshot=false)` to get `element_token` handles.
    - Act by `element_token` with `delivery_mode="background"` (verified via OS accessibility).
    - If the response reports `effect="unverifiable"` or `escalation`, follow its recommendation (`x,y` pixel click, `browser_*` CDP tools, or `delivery_mode="foreground"` only if allowed).
@@ -76,10 +72,140 @@ Rules:
 
 COMPACT_SYSTEM_PROMPT = """You compress a computer-use agent's conversation history into a concise, accurate handoff memory.
 Preserve:
-- Exact target machines, OSes, PIDs, paths, URLs, ports, and files created or modified.
+- Exact target machines, OSes, PIDs, window_ids, paths, URLs, ports, and files created or modified.
 - Key actions already completed and their verified outcomes.
 - Open items, errors encountered, or user answers from ask_user.
 Omit raw accessibility trees and verbose logs. Return crisp bullet points (max ~300 words)."""
+
+_XML_BLEED_PAIR_RE = re.compile(
+    r"<arg_key>\s*([^<\s]+)\s*</arg_key>\s*<arg_value>(.*?)</arg_value>",
+    re.DOTALL,
+)
+_XML_BLEED_SPLIT_RE = re.compile(r"</arg_value>\s*<arg_key>\s*([^<\s]+)\s*$", re.DOTALL)
+
+
+def _coerce_xml_value(raw: str) -> Any:
+    s = raw.strip()
+    if not s:
+        return ""
+    if s.lower() == "true":
+        return True
+    if s.lower() == "false":
+        return False
+    try:
+        return json.loads(s)
+    except json.JSONDecodeError:
+        return s
+
+
+def _sanitize_xml_bleed_dict(data: dict[str, Any]) -> dict[str, Any]:
+    """Repair keys/values corrupted by local-LLM XML tool-call bleed like '</arg_value><arg_key>window_id'."""
+    cleaned: dict[str, Any] = {}
+    for k, v in data.items():
+        key = str(k)
+        # Case 1: Key itself contains XML bleed (e.g. "remote-debugging-port=9222</arg_value><arg_key>window_id")
+        if "</arg_value>" in key or "<arg_key>" in key:
+            m = _XML_BLEED_SPLIT_RE.search(key)
+            if m:
+                recovered_key = m.group(1).strip()
+                if recovered_key and recovered_key not in cleaned:
+                    cleaned[recovered_key] = v
+                continue
+        # Case 2: Value string contains trailing "</arg_value><arg_key>k2</arg_key><arg_value>v2"
+        if isinstance(v, str) and ("</arg_value>" in v or "<arg_key>" in v):
+            head = v.split("</arg_value>", 1)[0]
+            cleaned[key] = head
+            for mk, mv in _XML_BLEED_PAIR_RE.findall(v):
+                if mk.strip() and mk.strip() not in cleaned:
+                    cleaned[mk.strip()] = _coerce_xml_value(mv)
+            continue
+        cleaned[key] = v
+    return cleaned
+
+
+def parse_tool_call_arguments(raw_args: str) -> tuple[dict[str, Any], str | None]:
+    """Parse tool-call JSON strictly, recovering XML bleed when possible instead of silently returning {}."""
+    text = (raw_args or "").strip()
+    if not text:
+        return {}, None
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return _sanitize_xml_bleed_dict(parsed), None
+        return {}, f"Tool arguments must be a JSON object, got {type(parsed).__name__}."
+    except json.JSONDecodeError as exc:
+        # Attempt 1: Recover XML <arg_key>/<arg_value> pairs
+        xml_pairs = _XML_BLEED_PAIR_RE.findall(text)
+        if xml_pairs:
+            recovered = {k.strip(): _coerce_xml_value(v) for k, v in xml_pairs if k.strip()}
+            if recovered:
+                return recovered, None
+        # Attempt 2: Trim trailing non-JSON garbage after last '}'
+        last_brace = text.rfind("}")
+        first_brace = text.find("{")
+        if first_brace != -1 and last_brace > first_brace:
+            try:
+                parsed = json.loads(text[first_brace : last_brace + 1])
+                if isinstance(parsed, dict):
+                    return _sanitize_xml_bleed_dict(parsed), None
+            except json.JSONDecodeError:
+                pass
+        return {}, (
+            f"Malformed JSON in tool arguments ({exc.msg}): {text[:240]!r}. "
+            "Re-issue this tool call with strictly valid JSON arguments."
+        )
+
+
+def _find_safe_tail_start(messages: list[dict[str, Any]], desired_keep: int = 4) -> int:
+    """Choose a tail slice index that NEVER splits an assistant(tool_calls) turn from its tool results."""
+    n = len(messages)
+    start = max(1, n - desired_keep)
+    while start > 1:
+        msg = messages[start]
+        role = msg.get("role")
+        if role == "tool":
+            start -= 1
+            continue
+        # Vision screenshot injections are role="user" list messages immediately after role="tool"
+        if role == "user" and isinstance(msg.get("content"), list) and start > 1:
+            if messages[start - 1].get("role") == "tool":
+                start -= 1
+                continue
+        break
+    return start
+
+
+def _compact_tool_call_summary(tc: dict[str, Any]) -> str:
+    fn = tc.get("function") or {}
+    name = str(fn.get("name") or "unknown")
+    raw_args = str(fn.get("arguments") or "{}")
+    try:
+        parsed = json.loads(raw_args)
+        if isinstance(parsed, dict):
+            short_args: dict[str, Any] = {}
+            for k, v in parsed.items():
+                if isinstance(v, str) and len(v) > 120:
+                    short_args[k] = v[:120] + f"...({len(v)}c)"
+                else:
+                    short_args[k] = v
+            return f"{name}({json.dumps(short_args)})"
+    except json.JSONDecodeError:
+        pass
+    return f"{name}({raw_args[:160]})"
+
+
+def _loop_target_key(tool: str, arguments: dict[str, Any]) -> str | None:
+    if tool in ("wait", "list_windows", "list_machines", "ask_user"):
+        return None
+    for k in ("path", "window_id", "url"):
+        val = arguments.get(k)
+        if val is not None and str(val).strip():
+            return f"{tool}:{str(val).strip()}"
+    if tool == "run_shell":
+        cmd = str(arguments.get("command") or "").strip()
+        if cmd:
+            return f"run_shell:{cmd[:80]}"
+    return None
 
 
 @dataclass
@@ -87,6 +213,7 @@ class LLMToolCall:
     id: str
     name: str
     arguments: dict[str, Any]
+    parse_error: str | None = None
 
 
 @dataclass
@@ -129,7 +256,7 @@ class LLMClient(Protocol):
 
 
 class OpenAICompatibleLLMClient:
-    """Connects to GLM-5.3 on DGX Spark (vLLM / SGLang / TensorRT-LLM / llama-server)."""
+    """Connects to any OpenAI-compatible inference server (vLLM, llama.cpp, TensorFold, LiteLLM, etc.)."""
 
     def __init__(self, config: FleetConfig) -> None:
         self._cfg = config.llm
@@ -164,14 +291,14 @@ class OpenAICompatibleLLMClient:
         parsed_calls: list[LLMToolCall] = []
         for tc in msg.tool_calls or []:
             raw_args = tc.function.arguments or "{}"
-            try:
-                args = json.loads(raw_args)
-                if not isinstance(args, dict):
-                    args = {}
-            except json.JSONDecodeError:
-                args = {}
+            args, parse_err = parse_tool_call_arguments(raw_args)
             parsed_calls.append(
-                LLMToolCall(id=tc.id, name=tc.function.name, arguments=args)
+                LLMToolCall(
+                    id=tc.id,
+                    name=tc.function.name,
+                    arguments=args,
+                    parse_error=parse_err,
+                )
             )
         usage = getattr(resp, "usage", None)
         p_tok = int(getattr(usage, "prompt_tokens", 0) or 0)
@@ -189,8 +316,9 @@ def prune_message_history(
     *,
     max_retained_screenshots: int = 2,
     max_old_tool_chars: int = 1200,
+    max_old_write_chars: int = 400,
 ) -> list[dict[str, Any]]:
-    """Keep KV-cache stable & context crisp by pruning old screenshots and oversized old trees."""
+    """Keep KV-cache stable & prevent local-LLM repetition drift by pruning old images, trees, and write_file args."""
     image_msg_indices: list[int] = []
     for idx, msg in enumerate(messages):
         content = msg.get("content")
@@ -206,6 +334,7 @@ def prune_message_history(
     )
     pruned: list[dict[str, Any]] = []
     cutoff_old_tool = max(0, len(messages) - 6)
+    cutoff_old_write = max(0, len(messages) - 8)
 
     for idx, msg in enumerate(messages):
         if idx in drop_images_in and isinstance(msg.get("content"), list):
@@ -229,6 +358,36 @@ def prune_message_history(
                     "content": f"{head}\n... [truncated earlier tool observation: {len(msg['content'])} chars]",
                 }
             )
+        elif (
+            idx < cutoff_old_write
+            and msg.get("role") == "assistant"
+            and isinstance(msg.get("tool_calls"), list)
+        ):
+            changed = False
+            new_tcs: list[dict[str, Any]] = []
+            for tc in msg["tool_calls"]:
+                fn = tc.get("function") if isinstance(tc, dict) else None
+                if isinstance(fn, dict) and fn.get("name") == "write_file":
+                    raw_arg = fn.get("arguments")
+                    if isinstance(raw_arg, str) and len(raw_arg) > max_old_write_chars:
+                        try:
+                            parsed = json.loads(raw_arg)
+                            if (
+                                isinstance(parsed, dict)
+                                and isinstance(parsed.get("content"), str)
+                                and len(parsed["content"]) > max_old_write_chars
+                            ):
+                                orig_len = len(parsed["content"])
+                                parsed["content"] = f"<omitted earlier write_file payload ({orig_len} chars)>"
+                                tc = {
+                                    **tc,
+                                    "function": {**fn, "arguments": json.dumps(parsed)},
+                                }
+                                changed = True
+                        except json.JSONDecodeError:
+                            pass
+                new_tcs.append(tc)
+            pruned.append({**msg, "tool_calls": new_tcs} if changed else msg)
         else:
             pruned.append(msg)
     return pruned
@@ -279,13 +438,16 @@ class TaskOrchestrator:
         return summary
 
     async def compact_session(self, session_key: str) -> dict[str, Any]:
-        """Summarize older messages in a machine session into a compact handoff memory."""
+        """Summarize older messages into a compact handoff memory without orphaning tool turns."""
         sess = self.get_session(session_key)
-        # Keep system message + last 4 messages intact; summarize everything in between
         if len(sess.messages) <= 6:
             return sess.to_summary(self._config.llm.context_window)
 
-        middle = sess.messages[1:-4]
+        tail_start = _find_safe_tail_start(sess.messages, desired_keep=4)
+        middle = sess.messages[1:tail_start]
+        if not middle:
+            return sess.to_summary(self._config.llm.context_window)
+
         transcript_parts: list[str] = []
         for m in middle:
             role = m.get("role", "unknown")
@@ -295,7 +457,14 @@ class TaskOrchestrator:
                     p.get("text", "[image]") for p in content if isinstance(p, dict)
                 )
             text = str(content or "").strip()
-            if text:
+            tcs = m.get("tool_calls")
+            if isinstance(tcs, list) and tcs:
+                tc_str = "; ".join(_compact_tool_call_summary(tc) for tc in tcs if isinstance(tc, dict))
+                if text:
+                    transcript_parts.append(f"{role}: {text[:500]} | calls: {tc_str[:600]}")
+                else:
+                    transcript_parts.append(f"{role} tool_calls: {tc_str[:800]}")
+            elif text:
                 transcript_parts.append(f"{role}: {text[:800]}")
         transcript = "\n".join(transcript_parts)[-24000:]
 
@@ -307,16 +476,16 @@ class TaskOrchestrator:
             [],
         )
         summary_text = (reply.content or "").strip() or "Previous steps completed."
+        kept_tail = sess.messages[tail_start:]
         sess.messages = [
             {"role": "system", "content": self.effective_system_prompt},
             {
                 "role": "user",
                 "content": f"[Compacted session memory from earlier turns]\n{summary_text}",
             },
-            *sess.messages[-4:],
+            *kept_tail,
         ]
         sess.compactions += 1
-        # Estimate reduced prompt tokens cleanly until the next real LLM turn reports exact usage
         sess.prompt_tokens = max(
             reply.completion_tokens,
             sum(len(str(m.get("content", ""))) for m in sess.messages) // 4,
@@ -357,7 +526,7 @@ class TaskOrchestrator:
         goal: str,
         target_machine: str | None = None,
     ) -> str:
-        """Ask the local GLM model to expand a vague/terse goal into clear executable steps."""
+        """Ask the configured LLM to expand a vague/terse goal into clear executable steps."""
         machine_ctx = "Target machine: auto-select from fleet."
         if target_machine:
             m = self._registry.get_config(target_machine)
@@ -390,12 +559,16 @@ class TaskOrchestrator:
     ) -> TaskRecord:
         task_id = f"tsk_{uuid.uuid4().hex[:10]}"
         session_key = target_machine or "__auto__"
+        # Clamp vision against model capability so text-only models never receive image_url blocks
+        effective_vision = bool(
+            self._config.llm.vision if vision is None else vision
+        ) and self._config.llm.vision
         record = TaskRecord(
             id=task_id,
             goal=goal,
             caller=caller,
             target_machine=target_machine,
-            vision=self._config.llm.vision if vision is None else vision,
+            vision=effective_vision,
             auto_approve=auto_approve,
             continue_session=continue_session,
             session_key=session_key,
@@ -470,17 +643,23 @@ class TaskOrchestrator:
                 sess.completion_tokens = 0
                 sess.compactions = 0
 
+        # Rolling loop-guard state (per task)
+        recent_targets: deque[str] = deque(maxlen=8)
+        last_call_sig: str | None = None
+        consecutive_failures = 0
+
         try:
             threshold_tokens = int(
                 self._config.llm.context_window * self._config.llm.compact_threshold_ratio
             )
+            max_msgs_before_compact = max(12, int(self._config.llm.compact_max_messages))
             for step_num in range(1, record.max_steps + 1):
-                # Auto-compact if previous turn crossed context threshold or message list grew huge
+                # Auto-compact before local-LLM attention degrades or token window nears threshold
                 if (
                     len(messages) > 10
                     and (
                         (record.prompt_tokens > 0 and record.prompt_tokens >= threshold_tokens)
-                        or len(messages) > 90
+                        or len(messages) >= max_msgs_before_compact
                     )
                 ):
                     sess.messages = messages
@@ -544,6 +723,29 @@ class TaskOrchestrator:
                 )
 
                 for tc in reply.tool_calls:
+                    # Do NOT execute with {} if JSON parsing failed — return explicit parse error
+                    if tc.parse_error:
+                        consecutive_failures += 1
+                        await self._append_step(
+                            record,
+                            TaskStep(
+                                step=step_num,
+                                kind="tool_result",
+                                tool=tc.name,
+                                content=tc.parse_error,
+                                effect="refused",
+                                verified=False,
+                            ),
+                        )
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc.id,
+                                "content": f"ARGUMENT PARSE ERROR: {tc.parse_error}",
+                            }
+                        )
+                        continue
+
                     machine_id = tc.arguments.get("machine")
                     if isinstance(machine_id, str) and machine_id:
                         touched_machines.add(machine_id)
@@ -587,6 +789,40 @@ class TaskOrchestrator:
                     tool_payload = outcome.text
                     if outcome.escalation:
                         tool_payload += f"\n[escalation hint: {json.dumps(outcome.escalation)}]"
+
+                    # Repetition / Loop Guard — appended directly to role="tool" (never mid-chat system!)
+                    guard_notes: list[str] = []
+                    call_sig = f"{tc.name}:{json.dumps(tc.arguments, sort_keys=True)}"
+                    if tc.name not in ("wait", "list_windows") and call_sig == last_call_sig:
+                        guard_notes.append(
+                            "You just issued the exact same tool call twice with identical arguments. "
+                            "Do NOT repeat it again — use the result you already have, switch approach, or call ask_user."
+                        )
+                    last_call_sig = call_sig
+
+                    target_key = _loop_target_key(tc.name, tc.arguments)
+                    if target_key:
+                        recent_targets.append(target_key)
+                        target_hits = sum(1 for item in recent_targets if item == target_key)
+                        if target_hits >= 4:
+                            guard_notes.append(
+                                f"You have acted on '{target_key}' {target_hits} times in the last 8 steps. "
+                                "Stop iterating on the same target — use what you already extracted, switch tools "
+                                "(e.g. `browser_prepare` for web pages), or call `ask_user`."
+                            )
+
+                    if outcome.ok:
+                        consecutive_failures = 0
+                    else:
+                        consecutive_failures += 1
+                        if consecutive_failures >= 3:
+                            guard_notes.append(
+                                f"{consecutive_failures} consecutive tool calls failed. "
+                                "Stop retrying the same strategy — diagnose the error, switch tools, or call `ask_user`."
+                            )
+
+                    if guard_notes:
+                        tool_payload = f"{tool_payload}\n\n[LOOP GUARD: {' '.join(guard_notes)}]".strip()
 
                     messages.append(
                         {
@@ -636,6 +872,7 @@ class TaskOrchestrator:
                 await self._events.publish(
                     "session_updated", sess.to_summary(self._config.llm.context_window)
                 )
+            self._executor.clear_session(record.id)
             for mid in touched_machines:
                 try:
                     await self._registry.get_adapter(mid).end_session(record.id)

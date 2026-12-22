@@ -42,6 +42,7 @@ class LLMConfig(BaseModel):
     default_max_elements: int = 100
     default_max_depth: int = 6
     compact_threshold_ratio: float = 0.7
+    compact_max_messages: int = 36
     system_prompt: str | None = None
 
     @property
@@ -135,6 +136,16 @@ class DefaultsConfig(BaseModel):
             r"wget\s+.*\|\s*(sh|bash)",
             r"(^|\s)(mkfs|dd|diskutil\s+erase)",
             r"chmod\s+777",
+            r"(^|\s)killall(\s|$)",
+            # Windows destructive & obfuscated PowerShell patterns
+            r"\bRemove-Item\b[^\n]*-(?:Recurse|r)\b",
+            r"\b(?:Stop|Restart)-Computer\b",
+            r"\bFormat-(?:Volume|Disk)\b",
+            r"\bClear-Disk\b",
+            r"\breg(?:\.exe)?\s+delete\b",
+            r"\b(?:irm|Invoke-RestMethod|iwr|Invoke-WebRequest)\b[^\n]*\|\s*(?:iex|Invoke-Expression)\b",
+            r"\b(?:iex|Invoke-Expression)\b",
+            r"(?:^|\s)-(?:e|en|enc|enco|encodedcommand)\b",
         ]
     )
     denied_paths: list[str] = Field(
