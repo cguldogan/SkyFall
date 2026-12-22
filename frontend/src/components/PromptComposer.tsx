@@ -6,12 +6,14 @@ interface PromptComposerProps {
   selectedMachine: MachineInfo | null;
   targetChoice: string;
   autoApprove: boolean;
+  autoEnhance: boolean;
   visionSupported: boolean;
   visionOverride: boolean;
   submitting: boolean;
   enhancing: boolean;
   onTargetChange: (choice: string) => void;
   onAutoApproveChange: (v: boolean) => void;
+  onAutoEnhanceChange: (v: boolean) => void;
   onVisionOverrideChange: (v: boolean) => void;
   onEnhance: (goal: string) => Promise<string | null>;
   onRun: (goal: string) => Promise<boolean>;
@@ -23,12 +25,14 @@ export const PromptComposer = memo(function PromptComposer({
   selectedMachine,
   targetChoice,
   autoApprove,
+  autoEnhance,
   visionSupported,
   visionOverride,
   submitting,
   enhancing,
   onTargetChange,
   onAutoApproveChange,
+  onAutoEnhanceChange,
   onVisionOverrideChange,
   onEnhance,
   onRun,
@@ -40,7 +44,15 @@ export const PromptComposer = memo(function PromptComposer({
   const triggerRun = async () => {
     const trimmed = goal.trim();
     if (!trimmed || submitting || enhancing) return;
-    const ok = await onRun(trimmed);
+    let toSubmit = trimmed;
+    if (autoEnhance) {
+      const enhanced = await onEnhance(trimmed);
+      if (enhanced) {
+        toSubmit = enhanced;
+        setGoal(enhanced);
+      }
+    }
+    const ok = await onRun(toSubmit);
     if (ok) setGoal("");
   };
 
@@ -71,8 +83,19 @@ export const PromptComposer = memo(function PromptComposer({
         </select>
         <div className="composer-toggles">
           <label
+            className={`checkbox ${autoEnhance ? "checkbox-accent" : ""}`}
+            title="Automatically expand/clarify your prompt with the LLM before running each task"
+          >
+            <input
+              type="checkbox"
+              checked={autoEnhance}
+              onChange={(e) => onAutoEnhanceChange(e.target.checked)}
+            />
+            Auto-enhance
+          </label>
+          <label
             className={`checkbox ${autoApprove ? "checkbox-warn" : ""}`}
-            title="Skip interactive approval prompts for this task (hard deny policies still apply)"
+            title="Skip interactive approval prompts for this task (hard deny and high-risk rules still apply)"
           >
             <input
               type="checkbox"
@@ -103,7 +126,11 @@ export const PromptComposer = memo(function PromptComposer({
       <textarea
         className="textarea"
         rows={3}
-        placeholder="Describe what the agent should do across your fleet…"
+        placeholder={
+          autoEnhance
+            ? "Describe your goal (Auto-enhance ON — will expand automatically on Run)…"
+            : "Describe what the agent should do across your fleet…"
+        }
         value={goal}
         onChange={(e) => setGoal(e.target.value)}
         onKeyDown={(e) => {
@@ -119,16 +146,16 @@ export const PromptComposer = memo(function PromptComposer({
             className="btn btn-sm"
             onClick={triggerEnhance}
             disabled={enhancing || submitting || !goal.trim()}
-            title="Ask the LLM to expand a vague or short prompt into clear step-by-step instructions"
+            title="Preview an expanded step-by-step prompt before running"
           >
-            {enhancing ? "Thinking…" : "Enhance"}
+            {enhancing ? "Enhancing…" : "Enhance"}
           </button>
           <button
             className="btn btn-primary"
             onClick={triggerRun}
             disabled={submitting || enhancing || !goal.trim()}
           >
-            {submitting ? "Starting…" : "Run Task"}
+            {enhancing ? "Enhancing…" : submitting ? "Starting…" : "Run Task"}
           </button>
         </div>
       </div>

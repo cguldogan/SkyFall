@@ -529,3 +529,35 @@ async def test_event_bus_ring_buffer_never_drops_live_subscriber(tmp_path: Path)
     assert "second" in log_path.read_text(encoding="utf-8")
     assert "first" not in log_path.read_text(encoding="utf-8")
 
+
+def test_format_browser_snapshot_exposes_structured_outline_and_refs() -> None:
+    from cua_fleet.agent.loop import _loop_target_key
+    from cua_fleet.agent.tools import _format_browser_snapshot
+
+    raw = ToolOutcome(
+        ok=True,
+        text="semantic snapshot p2 of https://www.bbc.co.uk/: 2 action ref(s), 1 content ref(s)",
+        raw={
+            "structuredContent": {
+                "status": "ok",
+                "mode": "snapshot",
+                "page": {"title": "BBC - Home", "url": "https://www.bbc.co.uk/"},
+                "snapshot": {"id": "p2", "complete": True, "continuation": "tok_next"},
+                "outline": "Heading: Welcome to the BBC\nLink: Premier League fixtures",
+                "refs": [
+                    {"ref": "p2:0", "role": "link", "label": "Sport", "actions": ["click"]},
+                    {"ref": "p2:1", "role": "link", "label": "News", "actions": ["click"]},
+                ],
+            }
+        },
+    )
+    formatted = _format_browser_snapshot(raw)
+    assert "Page: BBC - Home (https://www.bbc.co.uk/)" in formatted.text
+    assert "continuation=tok_next" in formatted.text
+    assert "Welcome to the BBC" in formatted.text
+    assert "[p2:0] link 'Sport'" in formatted.text
+
+    # Loop guard must track repeated browser_state calls even without url/window_id
+    assert _loop_target_key("browser_state", {"machine": "win-1", "query": "News"}) == "browser_state:win-1"
+
+

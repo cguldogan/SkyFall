@@ -19,6 +19,43 @@ export interface SessionSummary {
   compactions: number;
 }
 
+export function readStoredBool(key: string, fallback: boolean): boolean {
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw === "1" || raw === "true") return true;
+    if (raw === "0" || raw === "false") return false;
+  } catch {
+    // ignore storage errors
+  }
+  return fallback;
+}
+
+export function writeStoredBool(key: string, value: boolean): void {
+  try {
+    localStorage.setItem(key, value ? "1" : "0");
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function readStoredString(key: string, fallback: string): string {
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw !== null) return raw;
+  } catch {
+    // ignore storage errors
+  }
+  return fallback;
+}
+
+export function writeStoredString(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function formatContext(tokens: number): string {
   if (tokens >= 1_000_000) {
     return `${(tokens / 1_000_000).toFixed(tokens % 1_000_000 === 0 ? 0 : 1)}M`;

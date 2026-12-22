@@ -178,6 +178,93 @@ def _truncate_window_list(text: str, max_lines: int = 25, max_chars: int = 1800)
     return joined
 
 
+def _format_browser_snapshot(outcome: ToolOutcome) -> ToolOutcome:
+    """Render cua-driver semantic_v2 structuredContent (page, outline, refs) into outcome.text.
+
+    cua-driver puts only a 1-line summary in content[0].text while placing the real
+    page title, URL, outline, action refs, and continuation token in structuredContent.
+    """
+    if not outcome.ok:
+        return outcome
+    sc = extract_structured_content(outcome)
+    if not sc or sc.get("mode") != "snapshot":
+        return outcome
+
+    parts: list[str] = []
+    if outcome.text:
+        parts.append(outcome.text)
+
+    page = sc.get("page")
+    if isinstance(page, dict):
+        title = str(page.get("title") or "").strip()
+        url = str(page.get("url") or "").strip()
+        if title or url:
+            parts.append(f"Page: {title} ({url})" if title else f"Page: {url}")
+
+    snap = sc.get("snapshot")
+    if isinstance(snap, dict):
+        meta_bits: list[str] = []
+        if snap.get("id"):
+            meta_bits.append(f"id={snap['id']}")
+        if snap.get("complete") is False:
+            meta_bits.append("complete=false")
+        if snap.get("continuation"):
+            meta_bits.append(f"continuation={snap['continuation']}")
+        if meta_bits:
+            parts.append("Snapshot: " + ", ".join(meta_bits))
+        if snap.get("hint"):
+            parts.append(f"Hint: {snap['hint']}")
+
+    outline = sc.get("outline")
+    if isinstance(outline, str) and outline.strip():
+        parts.append("\n[Page Outline]\n" + outline.strip()[:7000])
+    elif isinstance(outline, list) and outline:
+        lines: list[str] = []
+        for item in outline[:120]:
+            if isinstance(item, str):
+                lines.append(item)
+            elif isinstance(item, dict):
+                ref = item.get("ref") or item.get("id") or ""
+                role = item.get("role") or item.get("kind") or ""
+                txt = item.get("text") or item.get("label") or item.get("name") or ""
+                prefix = f"[{ref}] " if ref else ""
+                lines.append(f"- {prefix}{role} {txt}".strip())
+        if lines:
+            parts.append("\n[Page Outline]\n" + "\n".join(lines)[:7000])
+
+    refs = sc.get("refs")
+    if isinstance(refs, list) and refs:
+        ref_lines: list[str] = []
+        for r in refs[:80]:
+            if not isinstance(r, dict):
+                continue
+            rid = r.get("ref") or ""
+            role = r.get("role") or r.get("kind") or r.get("node") or ""
+            label = str(r.get("label") or r.get("name") or r.get("text") or "").strip()[:100]
+            actions = r.get("actions")
+            act_str = f" actions={actions}" if isinstance(actions, list) and actions else ""
+            ref_lines.append(f"- [{rid}] {role} {label!r}{act_str}")
+        if ref_lines:
+            extra = f"\n... ({len(refs) - 80} more refs; use `query` to filter)" if len(refs) > 80 else ""
+            parts.append("\n[Action Refs]\n" + "\n".join(ref_lines)[:5000] + extra)
+
+    content_refs = sc.get("content_refs")
+    if isinstance(content_refs, list) and content_refs and not outline:
+        c_lines: list[str] = []
+        for cr in content_refs[:60]:
+            if not isinstance(cr, dict):
+                continue
+            rid = cr.get("ref") or ""
+            txt = str(cr.get("text") or cr.get("label") or "").strip()[:140]
+            if txt:
+                c_lines.append(f"- [{rid}] {txt}")
+        if c_lines:
+            parts.append("\n[Page Content]\n" + "\n".join(c_lines)[:5000])
+
+    rendered = "\n".join(parts).strip()
+    return outcome.model_copy(update={"text": rendered})
+
+
 def build_fleet_tool_definitions() -> list[dict[str, Any]]:
     """Return the compact fleet tool JSON schemas (MCP-compatible inputSchema format)."""
     return [
@@ -1272,15 +1359,17 @@ class FleetToolExecutor:
                     return nav_out
                 await asyncio.sleep(0.4)
 
-            snap_out = await adapter.call_driver_tool(
-                "get_browser_state",
-                {
-                    "target_id": target_id,
-                    "tab_id": tab_id,
-                    "snapshot_format": "semantic_v2",
-                    "include_screenshot": False,
-                },
-                session_id=session_id,
+            snap_out = _format_browser_snapshot(
+                await adapter.call_driver_tool(
+                    "get_browser_state",
+                    {
+                        "target_id": target_id,
+                        "tab_id": tab_id,
+                        "snapshot_format": "semantic_v2",
+                        "include_screenshot": False,
+                    },
+                    session_id=session_id,
+                )
             )
             header = json.dumps(
                 {
@@ -1352,7 +1441,8 @@ class FleetToolExecutor:
             for opt_k in ("query", "scope_ref", "continuation"):
                 if arguments.get(opt_k):
                     snap_args[opt_k] = str(arguments[opt_k])
-            return await adapter.call_driver_tool("get_browser_state", snap_args, session_id=session_id)
+            raw_snap = await adapter.call_driver_tool("get_browser_state", snap_args, session_id=session_id)
+            return _format_browser_snapshot(raw_snap)
 
         if tool == "browser_act":
             machine_id = adapter.config.id

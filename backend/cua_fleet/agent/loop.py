@@ -35,9 +35,11 @@ Handling vague goals, app development, and clarifying questions:
   - Put your recommended option first (e.g. `"Option A (Recommended)"`) and provide 2–4 crisp options — the user can click an option OR type a custom reply, and you will receive their answer and continue executing seamlessly in the same conversation.
   - Do NOT ask trivial questions you can answer by inspecting the machine (`list_windows`, `discover_agents`, `run_shell`).
 - Inspect the current machine state FIRST (`list_windows` and, on Tier 1, `run_shell` to inspect recent files/processes) so you understand what is ALREADY running or ALREADY finished — never blindly re-run work that is already in progress or completed!
-- Web pages, browsers, and opening URLs:
-  - **Reading or interacting with modern web pages (news, SPAs, dashboards, web apps):** Call **`browser_prepare(machine, url=...)`** first! It launches an isolated CDP-enabled Chromium window (no profile picker), binds the active tab, navigates to `url`, and returns a `semantic_v2` page snapshot in ONE step. Follow up with `browser_state` (with optional `query`, `scope_ref`, `continuation`) and `browser_act`. **NEVER download large raw HTML pages and write regex parsers in `run_shell`.**
-  - **Opening a URL and leaving it visible on screen for the user:** Because isolated `browser_prepare` windows close automatically when the task ends, use **`launch_app(machine, app="chrome.exe"|"Google Chrome"|"google-chrome", urls=["http://..."])`** (or `msedge.exe` if Chrome is absent) when the user wants a browser page left open after you finish.
+- Web pages, browsers, and opening URLs (NEVER open two browsers for the same URL!):
+  - **ALWAYS call `list_windows` FIRST** before launching a browser so you know if Chrome/Edge is already open (and avoid launching duplicate browsers!).
+  - **Pick ONE strategy — NEVER combine `launch_app` and `browser_prepare` for the same simple open-URL task:**
+    - **Just open a URL and leave it visible on screen for the user** (e.g. "open bbc.com", "open localhost:3000"): Call **`launch_app(machine, app="chrome.exe"|"Google Chrome"|"google-chrome", urls=["https://..."])`** (prefer Google Chrome over Edge to avoid Edge's "What's new" tab; fall back to `msedge.exe` only if Chrome is absent). Wait ~3s, verify the window title via `list_windows` shows the page loaded, and **FINISH immediately** — do NOT also call `browser_prepare` (isolated `browser_prepare` windows close when the task ends!).
+    - **Read, search, click, or extract content from a web page** (e.g. "find today's fixtures on BBC Sport", "fill a web form"): Call **`browser_prepare(machine, url=...)`** ONLY (do NOT call `launch_app` first!). It launches an isolated CDP Chromium window (no profile picker), navigates to `url`, and returns the page title, outline, and clickable refs in ONE step. Follow up with `browser_state` (with `query`/`continuation`) and `browser_act`. **NEVER download large raw HTML pages and write regex parsers in `run_shell`.**
   - NEVER call bare `Start-Process "path\\to\\index.html"` on Windows (it triggers the `OpenWith.exe` dialog) and NEVER fumble through Chrome's `Ctrl+O` File Open dialog.
 - Shell execution & long-running CLI jobs (Tier 1):
   - On Windows, `run_shell` ALREADY executes directly inside PowerShell (UTF-8, `-EncodedCommand`). **NEVER wrap commands in `powershell -Command "..."`** (double quotes strip `$variables`).
@@ -65,10 +67,12 @@ Follow the Computer-Use 2.0 Action Ladder strictly:
 ENHANCE_PROMPT_SYSTEM = """You rewrite vague, terse, or casual computer-use prompts into clear, concrete, executable instructions for a desktop automation agent.
 Rules:
 - Keep the user's exact intent — do NOT invent unrelated tasks.
-- Make implicit steps explicit (which app/tool to open, exact UI or shell actions, whether to press Enter/submit, and how to verify completion).
+- Make implicit steps explicit (check open windows first, which app/tool to use, exact UI or shell actions, and a concise verification step).
+- For simple "open <url>" requests: instruct checking open windows first and opening the URL in ONE browser (Google Chrome via `launch_app` with `urls`), verifying the window title, and finishing — NEVER instruct launching multiple browsers.
+- For "read / check / extract info from <website>" requests: instruct using `browser_prepare(url=...)` + `browser_state` directly.
 - Tailor the steps to the target machine's OS (macOS / Windows / Linux) and security tier (Tier 1 allows shell + files + GUI; Tier 2 is GUI-only).
 - If the prompt is already crystal-clear and detailed, refine it lightly without unnecessary bloat.
-- Return ONLY the improved prompt text (plain text, concise, 2-6 lines max, no markdown fences or preamble)."""
+- Return ONLY the improved prompt text (plain text, concise, 2-5 lines max, no markdown fences or preamble)."""
 
 COMPACT_SYSTEM_PROMPT = """You compress a computer-use agent's conversation history into a concise, accurate handoff memory.
 Preserve:
@@ -201,6 +205,9 @@ def _loop_target_key(tool: str, arguments: dict[str, Any]) -> str | None:
         val = arguments.get(k)
         if val is not None and str(val).strip():
             return f"{tool}:{str(val).strip()}"
+    if tool in ("browser_state", "browser_act"):
+        mid = str(arguments.get("machine") or "browser").strip()
+        return f"{tool}:{mid}"
     if tool == "run_shell":
         cmd = str(arguments.get("command") or "").strip()
         if cmd:

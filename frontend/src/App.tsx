@@ -18,7 +18,11 @@ import {
   buildSensitiveTermsRegex,
   formatContext,
   osLabel,
+  readStoredBool,
+  readStoredString,
   redactPII,
+  writeStoredBool,
+  writeStoredString,
   type SessionSummary,
   type WindowItem,
 } from "./utils";
@@ -30,7 +34,9 @@ const MAX_CLIENT_TASKS = 50;
 export function App() {
   const [health, setHealth] = useState<HealthSummary | null>(null);
   const [machines, setMachines] = useState<MachineInfo[]>([]);
-  const [selectedId, setSelectedId] = useState<string>("");
+  const [selectedId, setSelectedId] = useState<string>(() =>
+    readStoredString("skyfall.selectedId", "")
+  );
   const [tasks, setTasks] = useState<TaskRecord[]>([]);
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
@@ -41,10 +47,21 @@ export function App() {
   const [wsConnected, setWsConnected] = useState(false);
 
   const [rightTab, setRightTab] = useState<RightTab>("drive");
-  const [targetChoice, setTargetChoice] = useState<string>("__selected__");
-  const [visionOverride, setVisionOverride] = useState(false);
-  const [autoApprove, setAutoApprove] = useState(false);
-  const [keepContext, setKeepContext] = useState(true);
+  const [targetChoice, setTargetChoice] = useState<string>(() =>
+    readStoredString("skyfall.targetChoice", "__selected__")
+  );
+  const [visionOverride, setVisionOverride] = useState<boolean>(() =>
+    readStoredBool("skyfall.visionOverride", false)
+  );
+  const [autoApprove, setAutoApprove] = useState<boolean>(() =>
+    readStoredBool("skyfall.autoApprove", false)
+  );
+  const [autoEnhance, setAutoEnhance] = useState<boolean>(() =>
+    readStoredBool("skyfall.autoEnhance", false)
+  );
+  const [keepContext, setKeepContext] = useState<boolean>(() =>
+    readStoredBool("skyfall.keepContext", true)
+  );
   const [sessions, setSessions] = useState<Record<string, SessionSummary>>({});
   const [compacting, setCompacting] = useState(false);
   const [showCompletedSteps, setShowCompletedSteps] = useState(false);
@@ -68,39 +85,62 @@ export function App() {
   const [settingsMsg, setSettingsMsg] = useState<string | null>(null);
   const [policyMachineId, setPolicyMachineId] = useState<string>("");
   const [iframeKey, setIframeKey] = useState(0);
-  const [viewerViewOnly, setViewerViewOnly] = useState(false);
-  const [blurStream, setBlurStream] = useState(false);
+  const [viewerViewOnly, setViewerViewOnly] = useState<boolean>(() =>
+    readStoredBool("skyfall.viewerViewOnly", false)
+  );
+  const [blurStream, setBlurStream] = useState<boolean>(() =>
+    readStoredBool("skyfall.blurStream", false)
+  );
 
-  const [privacyMode, setPrivacyMode] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem("cua-fleet.privacyMode") === "1";
-    } catch {
-      return false;
-    }
-  });
-  const [sidebarHidden, setSidebarHidden] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem("cua-fleet.sidebarHidden") === "1";
-    } catch {
-      return false;
-    }
-  });
-  const [consoleHidden, setConsoleHidden] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem("cua-fleet.consoleHidden") === "1";
-    } catch {
-      return false;
-    }
-  });
+  const [privacyMode, setPrivacyMode] = useState<boolean>(() =>
+    readStoredBool("cua-fleet.privacyMode", false)
+  );
+  const [sidebarHidden, setSidebarHidden] = useState<boolean>(() =>
+    readStoredBool("cua-fleet.sidebarHidden", false)
+  );
+  const [consoleHidden, setConsoleHidden] = useState<boolean>(() =>
+    readStoredBool("cua-fleet.consoleHidden", false)
+  );
+
+  const handleSelectMachine = useCallback((id: string) => {
+    setSelectedId(id);
+    writeStoredString("skyfall.selectedId", id);
+  }, []);
+
+  const handleTargetChoiceChange = useCallback((choice: string) => {
+    setTargetChoice(choice);
+    writeStoredString("skyfall.targetChoice", choice);
+  }, []);
+
+  const handleAutoApproveChange = useCallback((v: boolean) => {
+    setAutoApprove(v);
+    writeStoredBool("skyfall.autoApprove", v);
+  }, []);
+
+  const handleAutoEnhanceChange = useCallback((v: boolean) => {
+    setAutoEnhance(v);
+    writeStoredBool("skyfall.autoEnhance", v);
+  }, []);
+
+  const handleKeepContextChange = useCallback((v: boolean) => {
+    setKeepContext(v);
+    writeStoredBool("skyfall.keepContext", v);
+  }, []);
+
+  const handleVisionOverrideChange = useCallback((v: boolean) => {
+    setVisionOverride(v);
+    writeStoredBool("skyfall.visionOverride", v);
+  }, []);
+
+  const handleBlurChange = useCallback((v: boolean) => {
+    setBlurStream(v);
+    writeStoredBool("skyfall.blurStream", v);
+  }, []);
 
   const togglePrivacy = useCallback(() => {
     setPrivacyMode((prev) => {
       const next = !prev;
-      try {
-        localStorage.setItem("cua-fleet.privacyMode", next ? "1" : "0");
-      } catch {
-        // ignore storage errors
-      }
+      writeStoredBool("cua-fleet.privacyMode", next);
       return next;
     });
   }, []);
@@ -108,11 +148,7 @@ export function App() {
   const toggleSidebar = useCallback(() => {
     setSidebarHidden((prev) => {
       const next = !prev;
-      try {
-        localStorage.setItem("cua-fleet.sidebarHidden", next ? "1" : "0");
-      } catch {
-        // ignore storage errors
-      }
+      writeStoredBool("cua-fleet.sidebarHidden", next);
       return next;
     });
   }, []);
@@ -120,11 +156,7 @@ export function App() {
   const toggleConsole = useCallback(() => {
     setConsoleHidden((prev) => {
       const next = !prev;
-      try {
-        localStorage.setItem("cua-fleet.consoleHidden", next ? "1" : "0");
-      } catch {
-        // ignore storage errors
-      }
+      writeStoredBool("cua-fleet.consoleHidden", next);
       return next;
     });
   }, []);
@@ -154,12 +186,14 @@ export function App() {
     if (hRes.ok) {
       const h: HealthSummary = await hRes.json();
       setHealth(h);
-      setVisionOverride(h.llm.vision);
+      if (!h.llm.vision) {
+        setVisionOverride(false);
+      }
     }
     if (mRes.ok) {
       const ms: MachineInfo[] = await mRes.json();
       setMachines(ms);
-      setSelectedId((prev) => prev || ms[0]?.id || "");
+      setSelectedId((prev) => (prev && ms.some((m) => m.id === prev) ? prev : ms[0]?.id || ""));
       setPolicyMachineId((prev) => prev || ms[0]?.id || "");
       setSetupPromptMachineId((prev) => prev || ms.find((x) => !x.health?.online)?.id || ms[0]?.id || "");
     }
@@ -702,6 +736,7 @@ export function App() {
 
   const handleViewOnlyChange = useCallback((v: boolean) => {
     setViewerViewOnly(v);
+    writeStoredBool("skyfall.viewerViewOnly", v);
     setIframeKey((k) => k + 1);
   }, []);
 
@@ -793,7 +828,7 @@ export function App() {
             machines={machines}
             selectedId={selectedId}
             probing={probing}
-            onSelect={setSelectedId}
+            onSelect={handleSelectMachine}
             onProbeAll={handleProbeAll}
             onToggleSidebar={toggleSidebar}
             displayMachineName={displayMachineName}
@@ -817,7 +852,7 @@ export function App() {
           loadingWindows={loadingWindows}
           capturingFrame={capturingFrame}
           windowStatusMsg={windowStatusMsg}
-          onBlurChange={setBlurStream}
+          onBlurChange={handleBlurChange}
           onViewOnlyChange={handleViewOnlyChange}
           onReloadStream={handleReloadStream}
           onLoadWindows={handleLoadWindows}
@@ -940,7 +975,7 @@ export function App() {
                       <input
                         type="checkbox"
                         checked={keepContext}
-                        onChange={(e) => setKeepContext(e.target.checked)}
+                        onChange={(e) => handleKeepContextChange(e.target.checked)}
                       />
                       Memory
                     </label>
@@ -968,13 +1003,15 @@ export function App() {
                   selectedMachine={selectedMachine}
                   targetChoice={targetChoice}
                   autoApprove={autoApprove}
+                  autoEnhance={autoEnhance}
                   visionSupported={Boolean(health?.llm.vision)}
                   visionOverride={visionOverride}
                   submitting={submitting}
                   enhancing={enhancing}
-                  onTargetChange={setTargetChoice}
-                  onAutoApproveChange={setAutoApprove}
-                  onVisionOverrideChange={setVisionOverride}
+                  onTargetChange={handleTargetChoiceChange}
+                  onAutoApproveChange={handleAutoApproveChange}
+                  onAutoEnhanceChange={handleAutoEnhanceChange}
+                  onVisionOverrideChange={handleVisionOverrideChange}
                   onEnhance={handleEnhancePrompt}
                   onRun={handleRunTask}
                   displayMachineName={displayMachineName}

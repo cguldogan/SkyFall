@@ -548,23 +548,30 @@ code, pre {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
 .composer-target {
-  flex: 1;
+  flex: 1 1 160px;
   min-width: 0;
 }
 
 .composer-toggles {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 10px;
   flex-shrink: 0;
 }
 
 .checkbox-warn {
   color: var(--amber);
+  font-weight: 600;
+}
+
+.checkbox-accent {
+  color: var(--cyan);
   font-weight: 600;
 }
 
