@@ -1,34 +1,39 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
-interface SpeechRecognitionAlternativeLike {
+export interface SpeechRecognitionAlternativeLike {
   transcript: string;
 }
 
-interface SpeechRecognitionResultLike {
+export interface SpeechRecognitionResultLike {
   isFinal: boolean;
   length: number;
   [index: number]: SpeechRecognitionAlternativeLike;
 }
 
-interface SpeechRecognitionResultListLike {
+export interface SpeechRecognitionResultListLike {
   length: number;
   [index: number]: SpeechRecognitionResultLike;
 }
 
-interface SpeechRecognitionEventLike {
+export interface SpeechRecognitionEventLike {
   resultIndex: number;
   results: SpeechRecognitionResultListLike;
 }
 
-interface SpeechRecognitionErrorEventLike {
+export interface SpeechRecognitionErrorEventLike {
   error: string;
+  message?: string;
 }
 
-interface SpeechRecognitionLike {
+export interface SpeechRecognitionLike {
   continuous: boolean;
   interimResults: boolean;
   lang: string;
   onstart: (() => void) | null;
+  onaudiostart: (() => void) | null;
+  onspeechstart: (() => void) | null;
+  onspeechend: (() => void) | null;
+  onaudioend: (() => void) | null;
   onend: (() => void) | null;
   onerror: ((ev: SpeechRecognitionErrorEventLike) => void) | null;
   onresult: ((ev: SpeechRecognitionEventLike) => void) | null;
@@ -37,9 +42,10 @@ interface SpeechRecognitionLike {
   abort: () => void;
 }
 
-type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
+export type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
+export type MicPermissionState = "granted" | "prompt" | "denied" | "unsupported" | "unknown";
 
-function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
+export function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
   if (typeof window === "undefined") return null;
   const w = window as unknown as {
     SpeechRecognition?: SpeechRecognitionCtor;
@@ -48,12 +54,83 @@ function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
   return w.SpeechRecognition || w.webkitSpeechRecognition || null;
 }
 
-function joinTranscript(base: string, addition: string): string {
+export function joinTranscript(base: string, addition: string): string {
   const b = base.trimEnd();
   const a = addition.trimStart();
   if (!b) return a;
   if (!a) return b;
   return `${b} ${a}`;
+}
+
+export function buildTranscriptFromResults(results: SpeechRecognitionResultListLike): {
+  finalText: string;
+  interimText: string;
+  combined: string;
+} {
+  let finalText = "";
+  let interimText = "";
+  for (let i = 0; i < results.length; i++) {
+    const res = results[i];
+    const piece = res?.[0]?.transcript || "";
+    if (!piece) continue;
+    if (res.isFinal) {
+      finalText = joinTranscript(finalText, piece);
+    } else {
+      interimText = joinTranscript(interimText, piece);
+    }
+  }
+  return {
+    finalText,
+    interimText,
+    combined: joinTranscript(finalText, interimText),
+  };
+}
+
+export async function queryMicrophonePermission(): Promise<MicPermissionState> {
+  if (typeof navigator === "undefined" || !navigator.permissions?.query) {
+    return "unsupported";
+  }
+  try {
+    const status = await navigator.permissions.query({
+      name: "microphone" as PermissionName,
+    });
+    if (status.state === "granted" || status.state === "prompt" || status.state === "denied") {
+      return status.state;
+    }
+    return "unknown";
+  } catch {
+    return "unsupported";
+  }
+}
+
+export async function hasAudioInputDevice(): Promise<boolean | null> {
+  if (typeof navigator === "undefined" || !navigator.mediaDevices?.enumerateDevices) {
+    return null;
+  }
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    return devices.some((d) => d.kind === "audioinput");
+  } catch {
+    return null;
+  }
+}
+
+function formatSpeechError(code: string, lang: string): string {
+  switch (code) {
+    case "not-allowed":
+    case "service-not-allowed":
+      return "Microphone/speech permission denied. Allow mic for this site and check OS Privacy -> Microphone.";
+    case "no-speech":
+      return "No speech detected — check your active microphone input and speak clearly.";
+    case "audio-capture":
+      return "No working microphone found or mic is busy (audio-capture).";
+    case "network":
+      return "Browser speech service unreachable (network error). Non-Google Chromium forks (Brave/Arc/etc.) often block Web Speech — try Chrome/Safari or macOS Dictation (Fn Fn).";
+    case "language-not-supported":
+      return `Browser speech recognition does not support language '${lang}'.`;
+    default:
+      return `Dictation error: ${code}`;
+  }
 }
 
 export interface UseSpeechDictationOptions {
@@ -63,18 +140,65 @@ export interface UseSpeechDictationOptions {
 
 export function useSpeechDictation({ getBaseText, onTextChange }: UseSpeechDictationOptions) {
   const supported = getSpeechRecognitionCtor() !== null;
+  const isSecure = typeof window === "undefined" ? true : window.isSecureContext !== false;
   const [listening, setListening] = useState(false);
+  const [statusText, setStatusText] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [permission, setPermission] = useState<MicPermissionState>("unknown");
 
   const recRef = useRef<SpeechRecognitionLike | null>(null);
   const baseTextRef = useRef("");
-  const finalChunkRef = useRef("");
+  const userStoppedRef = useRef(false);
+  const audioStartedRef = useRef(false);
+  const gotTranscriptRef = useRef(false);
+  const hadErrorRef = useRef(false);
+  const permissionRef = useRef<MicPermissionState>("unknown");
+
   const onTextChangeRef = useRef(onTextChange);
   onTextChangeRef.current = onTextChange;
   const getBaseTextRef = useRef(getBaseText);
   getBaseTextRef.current = getBaseText;
 
+  // Monitor microphone permission state when Permissions API supports it
+  useEffect(() => {
+    let active = true;
+    let statusObj: PermissionStatus | null = null;
+    const onChange = () => {
+      if (!active || !statusObj) return;
+      const st = statusObj.state as MicPermissionState;
+      permissionRef.current = st;
+      setPermission(st);
+    };
+
+    if (typeof navigator !== "undefined" && navigator.permissions?.query) {
+      navigator.permissions
+        .query({ name: "microphone" as PermissionName })
+        .then((st) => {
+          if (!active) return;
+          statusObj = st;
+          const val = st.state as MicPermissionState;
+          permissionRef.current = val;
+          setPermission(val);
+          st.addEventListener?.("change", onChange);
+        })
+        .catch(() => {
+          if (!active) return;
+          permissionRef.current = "unsupported";
+          setPermission("unsupported");
+        });
+    } else {
+      permissionRef.current = "unsupported";
+      setPermission("unsupported");
+    }
+
+    return () => {
+      active = false;
+      statusObj?.removeEventListener?.("change", onChange);
+    };
+  }, []);
+
   const stop = useCallback(() => {
+    userStoppedRef.current = true;
     const rec = recRef.current;
     if (rec) {
       try {
@@ -84,14 +208,29 @@ export function useSpeechDictation({ getBaseText, onTextChange }: UseSpeechDicta
       }
     }
     setListening(false);
+    setStatusText(null);
   }, []);
 
   const start = useCallback(() => {
     const Ctor = getSpeechRecognitionCtor();
     if (!Ctor) {
-      setError("Speech dictation is not supported in this browser.");
+      setError("Web Speech API is not supported in this browser (try Chrome, Edge, or Safari).");
       return;
     }
+    if (typeof window !== "undefined" && window.isSecureContext === false) {
+      setError(
+        "Voice dictation requires a Secure Context (open via http://127.0.0.1:8490, localhost, or https://)."
+      );
+      return;
+    }
+    if (permissionRef.current === "denied") {
+      setStatusText(null);
+      setError(formatSpeechError("not-allowed", ""));
+      return;
+    }
+
+    setError(null);
+
     if (recRef.current) {
       try {
         recRef.current.abort();
@@ -99,59 +238,105 @@ export function useSpeechDictation({ getBaseText, onTextChange }: UseSpeechDicta
         // ignore
       }
     }
-    setError(null);
-    baseTextRef.current = getBaseTextRef.current();
-    finalChunkRef.current = "";
 
+    userStoppedRef.current = false;
+    audioStartedRef.current = false;
+    gotTranscriptRef.current = false;
+    hadErrorRef.current = false;
+    baseTextRef.current = getBaseTextRef.current();
+
+    const lang =
+      typeof navigator !== "undefined" && navigator.language ? navigator.language : "en-US";
     const rec = new Ctor();
     rec.continuous = true;
     rec.interimResults = true;
-    rec.lang = typeof navigator !== "undefined" && navigator.language ? navigator.language : "en-US";
+    rec.lang = lang;
 
     rec.onstart = () => {
       setListening(true);
+      setStatusText("Listening…");
+    };
+
+    rec.onaudiostart = () => {
+      audioStartedRef.current = true;
+      setStatusText("Mic active — speak now…");
+    };
+
+    rec.onspeechstart = () => {
+      setStatusText("Hearing speech…");
+    };
+
+    rec.onspeechend = () => {
+      if (!userStoppedRef.current) {
+        setStatusText("Processing speech…");
+      }
     };
 
     rec.onresult = (ev) => {
-      let interim = "";
-      for (let i = ev.resultIndex; i < ev.results.length; i++) {
-        const res = ev.results[i];
-        const piece = res[0]?.transcript || "";
-        if (res.isFinal) {
-          finalChunkRef.current = joinTranscript(finalChunkRef.current, piece);
-        } else {
-          interim += piece;
-        }
+      const { combined } = buildTranscriptFromResults(ev.results);
+      if (combined) {
+        gotTranscriptRef.current = true;
+        setStatusText("Transcribing…");
+        onTextChangeRef.current(joinTranscript(baseTextRef.current, combined));
       }
-      const combinedSpeech = joinTranscript(finalChunkRef.current, interim);
-      onTextChangeRef.current(joinTranscript(baseTextRef.current, combinedSpeech));
     };
 
     rec.onerror = (ev) => {
-      if (ev.error === "aborted" || ev.error === "no-speech") {
+      if (ev.error === "aborted" && userStoppedRef.current) {
         return;
       }
-      if (ev.error === "not-allowed" || ev.error === "service-not-allowed") {
-        setError("Microphone permission denied.");
-      } else {
-        setError(`Dictation error: ${ev.error}`);
-      }
+      hadErrorRef.current = true;
+      setError(formatSpeechError(ev.error, lang));
       setListening(false);
+      setStatusText(null);
     };
 
     rec.onend = () => {
       setListening(false);
+      setStatusText(null);
       recRef.current = null;
+      if (!userStoppedRef.current && !gotTranscriptRef.current && !hadErrorRef.current) {
+        setError(
+          `Dictation ended with no transcript (mic: ${permissionRef.current}, audio: ${
+            audioStartedRef.current ? "captured" : "not started"
+          }). Check browser/OS mic input, or use OS dictation (macOS Fn Fn).`
+        );
+      }
     };
 
     recRef.current = rec;
+    setListening(true);
+    setStatusText("Starting mic…");
+    // Call start() synchronously inside the click handler to preserve browser user-gesture activation
     try {
       rec.start();
     } catch (err) {
+      hadErrorRef.current = true;
       setError(`Could not start dictation: ${String(err)}`);
       setListening(false);
+      setStatusText(null);
       recRef.current = null;
+      return;
     }
+
+    // Refresh permission & device diagnostics in the background without breaking user-gesture activation
+    void queryMicrophonePermission().then((perm) => {
+      permissionRef.current = perm;
+      setPermission(perm);
+    });
+    void hasAudioInputDevice().then((hasMic) => {
+      if (hasMic === false && !gotTranscriptRef.current) {
+        hadErrorRef.current = true;
+        setError(formatSpeechError("audio-capture", lang));
+        try {
+          rec.abort();
+        } catch {
+          // ignore
+        }
+        setListening(false);
+        setStatusText(null);
+      }
+    });
   }, []);
 
   const toggle = useCallback(() => {
@@ -164,6 +349,7 @@ export function useSpeechDictation({ getBaseText, onTextChange }: UseSpeechDicta
 
   useEffect(() => {
     return () => {
+      userStoppedRef.current = true;
       if (recRef.current) {
         try {
           recRef.current.abort();
@@ -175,5 +361,15 @@ export function useSpeechDictation({ getBaseText, onTextChange }: UseSpeechDicta
     };
   }, []);
 
-  return { supported, listening, error, start, stop, toggle };
+  return {
+    supported,
+    isSecure,
+    permission,
+    listening,
+    statusText,
+    error,
+    start,
+    stop,
+    toggle,
+  };
 }

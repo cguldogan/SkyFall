@@ -151,7 +151,16 @@ export const PromptComposer = memo(function PromptComposer({
           }
         }}
       />
-      {dictation.error && <div className="composer-hint">{dictation.error}</div>}
+      {dictation.statusText && !dictation.error && (
+        <div className="composer-status" role="status" aria-live="polite">
+          {dictation.statusText}
+        </div>
+      )}
+      {dictation.error && (
+        <div className="composer-hint" role="alert">
+          {dictation.error}
+        </div>
+      )}
       <div className="composer-footer">
         <span className="muted">⌘+Enter to run</span>
         <div className="panel-header-actions">
@@ -165,7 +174,7 @@ export const PromptComposer = memo(function PromptComposer({
                 ? "Browser Web Speech API unavailable in this browser"
                 : dictation.listening
                 ? "Stop voice dictation"
-                : "Dictate prompt using browser Web Speech API (no LLM call)"
+                : `Dictate prompt using browser Web Speech API (mic permission: ${dictation.permission})`
             }
             aria-pressed={dictation.listening}
           >
