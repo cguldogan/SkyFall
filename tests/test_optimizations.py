@@ -503,3 +503,29 @@ async def test_turn_aligned_compaction_loop_guard_and_vision_clamp(tmp_path: Pat
     third_call_msgs = dup_llm.seen_messages[2]
     assert all(m["role"] != "system" for m in third_call_msgs[1:])
     assert any(m["role"] == "tool" and "[LOOP GUARD:" in m["content"] for m in third_call_msgs)
+
+
+@pytest.mark.asyncio
+async def test_event_bus_ring_buffer_never_drops_live_subscriber(tmp_path: Path) -> None:
+    bus = EventBus(max_queue_size=3)
+    raw_q = bus.subscribe_raw()
+    for i in range(6):
+        await bus.publish("tick", {"seq": i})
+    # Subscriber must STILL be alive and hold the newest 3 events (3, 4, 5)
+    received = [json.loads(raw_q.get_nowait())["payload"]["seq"] for _ in range(3)]
+    assert received == [3, 4, 5]
+    bus.unsubscribe_raw(raw_q)
+
+    # AuditLog persistent handle writes, clears cleanly, and continues writing
+    from cua_fleet.models import AuditEntry
+
+    log_path = tmp_path / "perf-audit.jsonl"
+    alog = AuditLog(log_path)
+    alog.record(AuditEntry(event="e1", caller="webui", summary="first"))
+    assert len(alog.list_recent()) == 1
+    assert alog.clear() == 1
+    alog.record(AuditEntry(event="e2", caller="webui", summary="second"))
+    alog.close()
+    assert "second" in log_path.read_text(encoding="utf-8")
+    assert "first" not in log_path.read_text(encoding="utf-8")
+

@@ -111,8 +111,14 @@ def build_proxy_router(get_machine) -> APIRouter:
     router = APIRouter()
     http_client = httpx.AsyncClient(
         timeout=httpx.Timeout(connect=6.0, read=120.0, write=60.0, pool=10.0),
+        limits=httpx.Limits(
+            max_connections=100,
+            max_keepalive_connections=30,
+            keepalive_expiry=60.0,
+        ),
         follow_redirects=False,
     )
+    router.http_client = http_client  # type: ignore[attr-defined]
 
     def _require_spacesd_machine(machine_id: str) -> MachineConfig:
         machine: MachineConfig | None = get_machine(machine_id)
@@ -216,7 +222,7 @@ def build_proxy_router(get_machine) -> APIRouter:
 
         async def _iter_bytes():
             try:
-                async for chunk in upstream_resp.aiter_bytes():
+                async for chunk in upstream_resp.aiter_bytes(chunk_size=65536):
                     yield chunk
             finally:
                 await upstream_resp.aclose()
@@ -249,11 +255,17 @@ def build_proxy_router(get_machine) -> APIRouter:
             extra_headers["Authorization"] = f"Bearer {token}"
 
         try:
+            # Disable permessage-deflate: /media carries pre-compressed H.264 frames,
+            # so zlib compression only burns CPU and adds frame latency.
             upstream = await websockets.connect(
                 upstream_url,
                 additional_headers=extra_headers,
                 subprotocols=subprotocols or None,  # type: ignore[arg-type]
                 max_size=32 * 1024 * 1024,
+                compression=None,
+                ping_interval=20,
+                ping_timeout=20,
+                write_limit=1024 * 1024,
             )
         except Exception:
             await websocket.close(code=1011)
@@ -302,6 +314,8 @@ def build_proxy_router(get_machine) -> APIRouter:
         done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in pending:
             task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
         for task in done:
             _ = task.exception() if not task.cancelled() else None
 

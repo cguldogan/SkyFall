@@ -644,6 +644,8 @@ code, pre {
   border-radius: 6px;
   padding: 8px;
   font-size: 12px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 72px;
 }
 .step-assistant { border-left: 3px solid var(--cyan); }
 .step-tool_call { border-left: 3px solid var(--purple); }
@@ -726,6 +728,8 @@ code, pre {
   padding: 9px 10px;
   color: var(--text);
   cursor: pointer;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 56px;
 }
 .task-row.selected { border-color: var(--cyan); }
 .task-row-top { display: flex; align-items: center; gap: 6px; font-size: 11px; }
@@ -923,6 +927,8 @@ code, pre {
   border-radius: 6px;
   padding: 7px 9px;
   font-size: 11px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 54px;
 }
 .audit-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .audit-summary { margin-top: 4px; color: var(--muted); word-break: break-word; }

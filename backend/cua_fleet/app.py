@@ -12,6 +12,7 @@ from typing import Any, Literal
 import yaml
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -153,6 +154,8 @@ def create_app(
         llm_client=llm_client,
     )
 
+    proxy_router = build_proxy_router(registry.get_config)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         probe_task: asyncio.Task[Any] | None = None
@@ -167,8 +170,12 @@ def create_app(
             await approvals.cancel_all()
             await questions.cancel_all()
             await registry.close_all()
+            proxy_client = getattr(proxy_router, "http_client", None)
+            if proxy_client is not None:
+                await proxy_client.aclose()
+            audit.close()
 
-    app = FastAPI(title="cua-fleet", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="SkyFall", version="0.1.0", lifespan=lifespan)
     app.state.config = config
     app.state.registry = registry
     app.state.policy = policy
@@ -179,6 +186,7 @@ def create_app(
     app.state.events = events
     app.state.audit = audit
 
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[
@@ -193,7 +201,7 @@ def create_app(
     )
 
     # Mount Secure-Context Live Viewer reverse proxy (/proxy/{machine_id}/...)
-    app.include_router(build_proxy_router(registry.get_config))
+    app.include_router(proxy_router)
 
     # Mount Streamable-HTTP Fleet MCP server (/mcp)
     app.include_router(
@@ -536,7 +544,7 @@ def create_app(
     @app.websocket("/ws/events")
     async def ws_events(websocket: WebSocket) -> None:
         await websocket.accept()
-        queue = events.subscribe()
+        queue = events.subscribe_raw()
         try:
             # Push initial snapshot immediately
             await websocket.send_json(
@@ -558,12 +566,16 @@ def create_app(
                 }
             )
             while True:
-                event = await queue.get()
-                await websocket.send_json(event)
-        except WebSocketDisconnect:
+                try:
+                    encoded_event = await asyncio.wait_for(queue.get(), timeout=25.0)
+                    await websocket.send_text(encoded_event)
+                except TimeoutError:
+                    # Lightweight heartbeat detects half-open Tailscale/proxy sockets early
+                    await websocket.send_text('{"type":"ping"}')
+        except (WebSocketDisconnect, Exception):
             pass
         finally:
-            events.unsubscribe(queue)
+            events.unsubscribe_raw(queue)
 
     # ------------------------------------------------------------------
     # Static Frontend (Local Web UI)
@@ -574,7 +586,16 @@ def create_app(
     if resolved_static.exists() and (resolved_static / "index.html").exists():
         assets_dir = resolved_static / "assets"
         if assets_dir.exists():
-            app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+            class ImmutableStaticFiles(StaticFiles):
+                async def get_response(self, path: str, scope):
+                    response = await super().get_response(path, scope)
+                    if response.status_code == 200:
+                        response.headers.setdefault(
+                            "Cache-Control", "public, max-age=31536000, immutable"
+                        )
+                    return response
+
+            app.mount("/assets", ImmutableStaticFiles(directory=assets_dir), name="assets")
 
         @app.get("/")
         async def serve_index() -> FileResponse:
