@@ -6,7 +6,7 @@
 
 **SkyFall** is an open-source, self-hosted control plane for **multi-machine AI computer use**, built on [`trycua/cua`](https://github.com/trycua/cua). Connect **any OpenAI-compatible LLM** (local or cloud) to observe, stream, and automate **macOS, Windows, and Linux** machines across your private network from a single Web UI, REST API, and MCP server.
 
-![SkyFall Web UI](docs/skyfall-ui.png)
+![SkyFall Desktop & Web UI](docs/skyfall-ui.png)
 
 ## Features
 
