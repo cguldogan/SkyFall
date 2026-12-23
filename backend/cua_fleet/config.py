@@ -52,7 +52,7 @@ class LLMConfig(BaseModel):
     default_max_elements: int = 100
     default_max_depth: int = 6
     compact_threshold_ratio: float = 0.7
-    compact_max_messages: int = 36
+    compact_max_messages: int = 48
     system_prompt: str | None = None
 
     @property

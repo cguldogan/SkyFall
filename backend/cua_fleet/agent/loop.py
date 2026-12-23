@@ -40,6 +40,8 @@ Handling vague goals, app development, and clarifying questions:
   - **Pick ONE strategy — NEVER combine `launch_app` and `browser_prepare` for the same simple open-URL task:**
     - **Just open a URL and leave it visible on screen for the user** (e.g. "open bbc.com", "open localhost:3000"): Call **`launch_app(machine, app="chrome.exe"|"Google Chrome"|"google-chrome", urls=["https://..."])`** (prefer Google Chrome over Edge to avoid Edge's "What's new" tab; fall back to `msedge.exe` only if Chrome is absent). Wait ~3s, verify the window title via `list_windows` shows the page loaded, and **FINISH immediately** — do NOT also call `browser_prepare` (isolated `browser_prepare` windows close when the task ends!).
     - **Read, search, click, or extract content from a web page** (e.g. "find today's fixtures on BBC Sport", "fill a web form"): Call **`browser_prepare(machine, url=...)`** ONLY (do NOT call `launch_app` first!). It launches an isolated CDP Chromium window (no profile picker), navigates to `url`, and returns the page title, outline, and clickable refs in ONE step. Follow up with `browser_state` (with `query`/`continuation`) and `browser_act`. **NEVER download large raw HTML pages and write regex parsers in `run_shell`.**
+    - **If a task asks to interact with a complex web page AND leave it open in Chrome**: Do NOT open a second browser (`browser_prepare`) after `launch_app`, and do NOT burn turns guessing/fabricating query parameters (e.g. Amazon `rh=...` IDs). Prefer passing `query` to `get_window_state` and `submit=true` on `type_text` when submitting search bars.
+  - **Escalate real-world blockers immediately via `ask_user`**: If a website blocks the goal because of region/shipping address (e.g. `"Deliver to United Kingdom"` showing no pre-Christmas delivery on `amazon.com`), login/CAPTCHA/2FA walls, missing filters, or `"No results for your search query"`, **STOP immediately** and call `ask_user` with crisp options (e.g. change shipping ZIP/country, switch storefront, or stop) instead of looping `browser_state` / `get_window_state` queries!
   - NEVER call bare `Start-Process "path\\to\\index.html"` on Windows (it triggers the `OpenWith.exe` dialog) and NEVER fumble through Chrome's `Ctrl+O` File Open dialog.
 - Shell execution & long-running CLI jobs (Tier 1):
   - On Windows, `run_shell` ALREADY executes directly inside PowerShell (UTF-8, `-EncodedCommand`). **NEVER wrap commands in `powershell -Command "..."`** (double quotes strip `$variables`).
@@ -59,7 +61,7 @@ Follow the Computer-Use 2.0 Action Ladder strictly:
    - First `list_windows` -> `get_window_state(include_screenshot=false)` to get `element_token` handles.
    - Act by `element_token` with `delivery_mode="background"` (verified via OS accessibility).
    - If the response reports `effect="unverifiable"` or `escalation`, follow its recommendation (`x,y` pixel click, `browser_*` CDP tools, or `delivery_mode="foreground"` only if allowed).
-   - Batch text into a single `type_text` call and reuse `pid`/`window_id`.
+   - Batch text into a single `type_text` call (pass `submit=true` to press Enter in the same call for search bars/forms!) and reuse `pid`/`window_id`.
    - After any unverified or mutating step, re-observe with `get_window_state` to verify the real state before reporting success.
 5. Never invent results. If an action is denied by policy or rejected by the human operator, stop and explain clearly.
 """
@@ -318,12 +320,29 @@ class OpenAICompatibleLLMClient:
         )
 
 
+def _quantized_prune_cutoff(total_messages: int, keep_tail: int, stride: int) -> int:
+    """Quantize the pruning boundary to fixed block steps so earlier prompt prefixes stay byte-identical
+    across consecutive turns (preserving local LLM KV cache on ExLlamaV3 / vLLM / SGLang)."""
+    raw = total_messages - keep_tail
+    if raw <= 0:
+        return 0
+    if stride <= 1:
+        return raw
+    # Align step jumps cleanly: stays constant for `stride` messages before advancing one block.
+    # For keep_tail=8, stride=10: len 1..11 -> 0; len 12..21 -> 4; len 22..31 -> 14; ...
+    first_jump = max(4, keep_tail // 2)
+    if raw < first_jump:
+        return 0
+    return first_jump + ((raw - first_jump) // stride) * stride
+
+
 def prune_message_history(
     messages: list[dict[str, Any]],
     *,
     max_retained_screenshots: int = 2,
     max_old_tool_chars: int = 1200,
     max_old_write_chars: int = 400,
+    prune_stride: int = 10,
 ) -> list[dict[str, Any]]:
     """Keep KV-cache stable & prevent local-LLM repetition drift by pruning old images, trees, and write_file args."""
     image_msg_indices: list[int] = []
@@ -340,8 +359,8 @@ def prune_message_history(
         else image_msg_indices
     )
     pruned: list[dict[str, Any]] = []
-    cutoff_old_tool = max(0, len(messages) - 6)
-    cutoff_old_write = max(0, len(messages) - 8)
+    cutoff_old_tool = _quantized_prune_cutoff(len(messages), keep_tail=6, stride=prune_stride)
+    cutoff_old_write = _quantized_prune_cutoff(len(messages), keep_tail=8, stride=prune_stride)
 
     for idx, msg in enumerate(messages):
         if idx in drop_images_in and isinstance(msg.get("content"), list):
@@ -651,9 +670,11 @@ class TaskOrchestrator:
                 sess.compactions = 0
 
         # Rolling loop-guard state (per task)
-        recent_targets: deque[str] = deque(maxlen=8)
+        recent_targets: deque[str] = deque(maxlen=10)
         last_call_sig: str | None = None
         consecutive_failures = 0
+        consecutive_readonly_reads = 0
+        last_readonly_key: str | None = None
 
         try:
             threshold_tokens = int(
@@ -794,6 +815,15 @@ class TaskOrchestrator:
                     )
 
                     tool_payload = outcome.text
+                    # Cap huge raw accessibility/DOM dumps ONCE at append time so they never
+                    # bloat prompt tokens or trigger repeated KV-cache invalidation later.
+                    max_live_tool_chars = 12_000
+                    if len(tool_payload) > max_live_tool_chars:
+                        tool_payload = (
+                            tool_payload[:max_live_tool_chars]
+                            + f"\n... [capped at {max_live_tool_chars} of {len(outcome.text)} chars; "
+                            "narrow with `query` or lower `max_elements`]"
+                        )
                     if outcome.escalation:
                         tool_payload += f"\n[escalation hint: {json.dumps(outcome.escalation)}]"
 
@@ -808,12 +838,35 @@ class TaskOrchestrator:
                     last_call_sig = call_sig
 
                     target_key = _loop_target_key(tc.name, tc.arguments)
+                    if tc.name in ("browser_state", "get_window_state") and target_key:
+                        if target_key == last_readonly_key:
+                            consecutive_readonly_reads += 1
+                        else:
+                            last_readonly_key = target_key
+                            consecutive_readonly_reads = 1
+                    elif tc.name not in ("wait", "list_windows"):
+                        consecutive_readonly_reads = 0
+                        last_readonly_key = None
+
+                    if consecutive_readonly_reads >= 5:
+                        guard_notes.append(
+                            f"HARD LOOP BREAKER: You have called '{tc.name}' on the same target "
+                            f"{consecutive_readonly_reads} consecutive times without taking an action. "
+                            "STOP calling it again. Either call `ask_user` right now to ask the operator "
+                            "how to resolve the blocker, or return your final answer explaining what you found."
+                        )
+                    elif consecutive_readonly_reads >= 3:
+                        guard_notes.append(
+                            f"You have read '{target_key}' {consecutive_readonly_reads} times in a row "
+                            "without acting. Stop re-querying — act on what you have, or call `ask_user` if blocked."
+                        )
+
                     if target_key:
                         recent_targets.append(target_key)
                         target_hits = sum(1 for item in recent_targets if item == target_key)
-                        if target_hits >= 4:
+                        if target_hits >= 4 and consecutive_readonly_reads < 3:
                             guard_notes.append(
-                                f"You have acted on '{target_key}' {target_hits} times in the last 8 steps. "
+                                f"You have acted on '{target_key}' {target_hits} times in the last 10 steps. "
                                 "Stop iterating on the same target — use what you already extracted, switch tools "
                                 "(e.g. `browser_prepare` for web pages), or call `ask_user`."
                             )

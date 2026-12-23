@@ -1,5 +1,6 @@
 import { memo } from "react";
 import type { TaskStep } from "../types";
+import { MarkdownContent } from "./MarkdownContent";
 
 interface TaskStepCardProps {
   step: TaskStep;
@@ -12,6 +13,7 @@ export const TaskStepCard = memo(function TaskStepCard({
   displayMachineId,
   maskText,
 }: TaskStepCardProps) {
+  const rendered = maskText(step.content);
   return (
     <div className={`step-card step-${step.kind}`}>
       <div className="step-head">
@@ -21,7 +23,13 @@ export const TaskStepCard = memo(function TaskStepCard({
         {step.tool && <strong>{step.tool}</strong>}
         {step.effect && <span className={`effect-pill effect-${step.effect}`}>{step.effect}</span>}
       </div>
-      <pre className="step-content">{maskText(step.content)}</pre>
+      {step.kind === "assistant" ? (
+        <div className="step-md">
+          <MarkdownContent text={rendered} compact />
+        </div>
+      ) : (
+        <pre className="step-content">{rendered}</pre>
+      )}
     </div>
   );
 });

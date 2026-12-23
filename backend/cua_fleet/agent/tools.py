@@ -323,7 +323,7 @@ def build_fleet_tool_definitions() -> list[dict[str, Any]]:
             "name": "get_window_state",
             "description": (
                 "Inspect a window's accessibility tree (with element_token handles) and optionally a screenshot. "
-                "Prefer include_screenshot=false first to save tokens and keep execution fast."
+                "Prefer include_screenshot=false first and pass `query` to narrow large web/app trees."
             ),
             "inputSchema": {
                 "type": "object",
@@ -331,6 +331,10 @@ def build_fleet_tool_definitions() -> list[dict[str, Any]]:
                     "machine": {"type": "string"},
                     "pid": {"type": "integer", "description": "Process ID from list_windows"},
                     "window_id": {"type": "string", "description": "Window ID from list_windows"},
+                    "query": {
+                        "type": "string",
+                        "description": "Optional text filter to find matching elements (e.g. 'Search', 'Delivery Day')",
+                    },
                     "max_elements": {"type": "integer", "default": 100},
                     "max_depth": {"type": "integer", "default": 6},
                     "include_screenshot": {"type": "boolean", "default": False},
@@ -368,7 +372,7 @@ def build_fleet_tool_definitions() -> list[dict[str, Any]]:
             "name": "type_text",
             "description": (
                 "Type text into a window field. Batch full strings into one call. "
-                "Pass element_token or x,y to focus the field first."
+                "Pass element_token or x,y to focus the field first. Set submit=true to press Enter immediately afterward."
             ),
             "inputSchema": {
                 "type": "object",
@@ -380,6 +384,11 @@ def build_fleet_tool_definitions() -> list[dict[str, Any]]:
                     "element_token": {"type": "string"},
                     "x": {"type": "number"},
                     "y": {"type": "number"},
+                    "submit": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "If true, automatically presses Enter right after typing (saves an LLM turn).",
+                    },
                     "delivery_mode": {
                         "type": "string",
                         "enum": ["background", "foreground"],
@@ -1220,13 +1229,16 @@ class FleetToolExecutor:
             want_shot = bool(arguments.get("include_screenshot", False)) or (
                 adapter.config.tier == 2 and allow_screenshots
             )
-            driver_args = {
+            driver_args: dict[str, Any] = {
                 "pid": int(arguments["pid"]),
                 "window_id": str(arguments["window_id"]),
                 "max_elements": int(arguments.get("max_elements", self._config.llm.default_max_elements)),
                 "max_depth": int(arguments.get("max_depth", self._config.llm.default_max_depth)),
                 "include_screenshot": want_shot,
             }
+            query_str = str(arguments.get("query") or "").strip()
+            if query_str:
+                driver_args["query"] = query_str
             return await adapter.call_driver_tool("get_window_state", driver_args, session_id=session_id)
 
         if tool in ("click", "type_text", "scroll"):
@@ -1235,16 +1247,38 @@ class FleetToolExecutor:
                 "pid": int(arguments["pid"]),
                 "window_id": str(arguments["window_id"]),
             }
+            delivery = str(arguments.get("delivery_mode", "background"))
             driver_args = {
                 "target": target,
-                "delivery_mode": str(arguments.get("delivery_mode", "background")),
+                "delivery_mode": delivery,
             }
             for k in ("element_token", "x", "y", "button", "count", "text", "direction", "amount"):
                 if k in arguments and arguments[k] is not None:
                     driver_args[k] = arguments[k]
             if tool == "click" and "clicks" in arguments and arguments["clicks"] is not None and "count" not in driver_args:
                 driver_args["count"] = int(arguments["clicks"])
-            return await adapter.call_driver_tool(tool, driver_args, session_id=session_id)
+            out = await adapter.call_driver_tool(tool, driver_args, session_id=session_id)
+            if (
+                tool == "type_text"
+                and out.ok
+                and not _needs_foreground_escalation(out)
+                and bool(arguments.get("submit"))
+            ):
+                enter_out = await adapter.call_driver_tool(
+                    "press_key",
+                    {"target": target, "key": "enter", "delivery_mode": delivery},
+                    session_id=session_id,
+                )
+                combined_text = f"{out.text}\n[submit=true -> press_key(enter): {enter_out.text}]"
+                return out.model_copy(
+                    update={
+                        "ok": out.ok and enter_out.ok,
+                        "text": combined_text,
+                        "effect": enter_out.effect or out.effect,
+                        "verified": enter_out.verified if enter_out.verified is not None else out.verified,
+                    }
+                )
+            return out
 
         if tool == "press_key":
             key_spec = str(arguments["key"])

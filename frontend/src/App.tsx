@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { FleetSidebar } from "./components/FleetSidebar";
 import { LiveViewerPane } from "./components/LiveViewerPane";
+import { MarkdownContent } from "./components/MarkdownContent";
 import { PromptComposer } from "./components/PromptComposer";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { TaskStepCard } from "./components/TaskStepCard";
@@ -1051,8 +1052,8 @@ export function App() {
                           ))}
                         {activeTask.final_answer && (
                           <div className="final-box">
-                            <strong>Final Answer</strong>
-                            <p>{maskText(activeTask.final_answer)}</p>
+                            <div className="final-box-title">Final Answer</div>
+                            <MarkdownContent text={maskText(activeTask.final_answer)} />
                           </div>
                         )}
                         {activeTask.error && (
